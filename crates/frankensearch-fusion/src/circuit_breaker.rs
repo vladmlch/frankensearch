@@ -56,9 +56,9 @@ pub struct CircuitBreakerConfig {
     /// Default: 500.
     pub latency_threshold_ms: u64,
 
-    /// Minimum Kendall tau improvement for quality tier to count as "useful".
-    /// If the quality tier re-ranking produces tau < this vs fast-only results,
-    /// it counts as a failure (quality didn't materially improve ranking).
+    /// Minimum normalized rank displacement for quality tier to count as "useful".
+    /// The searcher supplies `(1 - Kendall tau) / 2`, not raw correlation.
+    /// This is a ranking-change proxy, not a measured relevance improvement.
     /// Default: 0.05.
     pub improvement_threshold: f64,
 
@@ -136,7 +136,7 @@ pub enum QualityOutcome {
     Success {
         /// Latency of the quality tier in milliseconds.
         latency_ms: u64,
-        /// Kendall tau improvement over fast-only results.
+        /// Normalized rank displacement over fast-only results, `(1 - tau) / 2`.
         tau_improvement: f64,
     },
     /// Quality tier completed but was too slow.
@@ -146,7 +146,7 @@ pub enum QualityOutcome {
     },
     /// Quality tier completed but didn't improve rankings.
     NotUseful {
-        /// Kendall tau improvement (below threshold).
+        /// Normalized rank displacement (below threshold).
         tau_improvement: f64,
     },
     /// Quality tier returned an error.

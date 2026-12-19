@@ -22,6 +22,13 @@ use super::results::{
 };
 use super::telemetry::{next_telemetry_identifier, telemetry_timestamp_now};
 
+pub(super) fn quality_rank_displacement(tau: Option<f64>) -> f64 {
+    // Correlation is largest when nothing changed. The breaker expects a
+    // change signal instead; insufficient overlap means a rebuilt ranking.
+    // Preserve NaN so the breaker's existing finite check refuses it.
+    tau.map_or(1.0, |value| (1.0 - value) / 2.0)
+}
+
 impl TwoTierSearcher {
     /// Execute progressive search, calling `on_phase` as results become available.
     ///
@@ -381,7 +388,7 @@ impl TwoTierSearcher {
                             let outcome = QualityOutcome::Success {
                                 latency_ms: u64::try_from(phase2_latency.as_millis())
                                     .unwrap_or(u64::MAX),
-                                tau_improvement: metrics.kendall_tau.unwrap_or(0.0),
+                                tau_improvement: quality_rank_displacement(metrics.kendall_tau),
                             };
                             let _ = circuit_breaker.record_outcome(&outcome);
                         }

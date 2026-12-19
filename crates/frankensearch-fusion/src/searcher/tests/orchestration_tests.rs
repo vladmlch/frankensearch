@@ -1,6 +1,64 @@
 use super::*;
 
 #[test]
+fn reversed_quality_ranking_does_not_trip_the_circuit_breaker() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let directory = tempfile::tempdir().expect("rank displacement index");
+        let config = TwoTierConfig {
+            quality_weight: 1.0,
+            ..TwoTierConfig::default()
+        };
+        let mut builder = TwoTierIndex::create(directory.path(), config.clone())
+            .expect("create rank displacement index");
+        builder.set_fast_embedder_id("stub-fast");
+        builder.set_quality_embedder_id("stub-quality");
+        for (i, x) in [0.2_f32, 0.4, 0.6, 0.8].into_iter().enumerate() {
+            let quality_x = 1.0 - x;
+            builder
+                .add_fast_record(format!("doc-{i}"), &[x, (1.0 - x * x).sqrt()])
+                .expect("add fast row");
+            builder
+                .add_quality_record(
+                    format!("doc-{i}"),
+                    &[quality_x, (1.0 - quality_x * quality_x).sqrt()],
+                )
+                .expect("add quality row");
+        }
+        let breaker = Arc::new(crate::circuit_breaker::CircuitBreaker::new(
+            crate::circuit_breaker::CircuitBreakerConfig {
+                latency_threshold_ms: u64::MAX,
+                ..crate::circuit_breaker::CircuitBreakerConfig::default()
+            },
+        ));
+        let searcher = TwoTierSearcher::new(
+            Arc::new(builder.finish().expect("finish rank displacement index")),
+            Arc::new(StubEmbedder::new("stub-fast", 2)),
+            config,
+        )
+        .with_quality_embedder(Arc::new(StubEmbedder::new("stub-quality", 2)))
+        .with_circuit_breaker(Arc::clone(&breaker));
+        for _ in 0..6 {
+            let metrics = searcher
+                .search(&cx, "find prior discussion about ownership", 4, |_| None, |_| {})
+                .await
+                .expect("quality reversal search");
+            assert!(metrics.kendall_tau.is_some_and(|tau| tau < -0.99));
+            assert!(breaker.is_closed());
+        }
+    });
+}
+
+#[test]
+fn breaker_rank_displacement_distinguishes_correlation_from_change() {
+    use super::super::orchestration::quality_rank_displacement;
+
+    assert!(quality_rank_displacement(Some(1.0)).abs() < f64::EPSILON);
+    assert!((quality_rank_displacement(Some(-1.0)) - 1.0).abs() < f64::EPSILON);
+    assert!((quality_rank_displacement(None) - 1.0).abs() < f64::EPSILON);
+    assert!(quality_rank_displacement(Some(f64::NAN)).is_nan());
+}
+
+#[test]
 fn phase1_awaits_pending_non_api_embedding_and_lexical_concurrently() {
     struct WaitingEmbedder(Arc<AtomicU64>);
 
