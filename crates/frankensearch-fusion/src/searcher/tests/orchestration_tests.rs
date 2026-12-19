@@ -1,5 +1,91 @@
 use super::*;
 
+#[test]
+fn phase1_awaits_pending_non_api_embedding_and_lexical_concurrently() {
+    struct WaitingEmbedder(Arc<AtomicU64>);
+
+    impl Embedder for WaitingEmbedder {
+        fn embed<'a>(&'a self, _cx: &'a Cx, _text: &'a str) -> SearchFuture<'a, Vec<f32>> {
+            Box::pin(std::future::poll_fn(move |task_cx| {
+                if self.0.load(Ordering::Acquire) == 0 {
+                    task_cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(Ok(vec![1.0, 0.0, 0.0, 0.0]))
+                }
+            }))
+        }
+
+        fn dimension(&self) -> usize {
+            4
+        }
+
+        fn id(&self) -> &str {
+            "waiting-static"
+        }
+
+        fn model_name(&self) -> &str {
+            "waiting-static"
+        }
+
+        fn is_semantic(&self) -> bool {
+            true
+        }
+
+        fn category(&self) -> ModelCategory {
+            ModelCategory::StaticEmbedder
+        }
+    }
+
+    struct WaitingLexical(Arc<AtomicU64>);
+
+    impl LexicalRead for WaitingLexical {
+        fn search<'a>(
+            &'a self,
+            cx: &'a Cx,
+            query: &'a str,
+            limit: usize,
+        ) -> SearchFuture<'a, Vec<ScoredResult>> {
+            Box::pin(async move {
+                let mut yielded = false;
+                std::future::poll_fn(|task_cx| {
+                    self.0.fetch_add(1, Ordering::AcqRel);
+                    if yielded {
+                        std::task::Poll::Ready(())
+                    } else {
+                        yielded = true;
+                        task_cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                StubLexical.search(cx, query, limit).await
+            })
+        }
+
+        fn doc_count(&self) -> SearchResult<usize> {
+            Ok(3)
+        }
+    }
+
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let lexical_polls = Arc::new(AtomicU64::new(0));
+        let searcher = TwoTierSearcher::new(
+            build_test_index(4),
+            Arc::new(WaitingEmbedder(Arc::clone(&lexical_polls))),
+            TwoTierConfig::default(),
+        )
+        .with_lexical(Arc::new(WaitingLexical(Arc::clone(&lexical_polls))));
+        let metrics = searcher
+            .search(&cx, "find prior discussion about ownership", 5, |_| None, |_| {})
+            .await
+            .expect("both Pending-first arms must finish");
+        assert!(lexical_polls.load(Ordering::Acquire) >= 2);
+        assert!(metrics.lexical_candidates > 0);
+        assert!(metrics.semantic_candidates > 0);
+    });
+}
+
 // ─── Tests ──────────────────────────────────────────────────────────
 
 #[test]

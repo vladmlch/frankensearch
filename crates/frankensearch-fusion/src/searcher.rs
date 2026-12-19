@@ -71,7 +71,7 @@ use admission::{
 };
 use results::{
     NormalizedExclusions, filter_scored_results_by_negations, filter_vector_hits_by_negations,
-    fused_hits_to_scored_results, is_shipped_hash_embedder, poll_immediate,
+    fused_hits_to_scored_results, is_shipped_hash_embedder,
     promoted_quality_source, scaled_budget, should_lexical_short_circuit, vector_exclusion_source,
     vector_hits_to_scored_results,
 };
@@ -454,80 +454,65 @@ impl TwoTierSearcher {
             }
         }
 
-        // If the embedder is an API embedder (genuinely async), we sequentially await
-        // the futures to avoid blocking the executor inside `rayon::join` and to prevent
-        // `poll_immediate` from aborting the Pending futures.
-        let is_async_embedder =
-            self.fast_embedder.category() == frankensearch_core::traits::ModelCategory::ApiEmbedder;
-        let embed_fast = || {
-            embed_admitted_query(
+        // Model category does not determine whether an implementation can yield.
+        // Poll both borrowed futures with the caller's waker and retain completed
+        // outputs until the other arm finishes. Dropping this join drops both arms.
+        let mut embed_future = std::pin::pin!(async {
+            let start = Instant::now();
+            let result = embed_admitted_query(
                 cx,
                 self.fast_embedder.as_ref(),
                 identity,
                 "fast",
                 semantic_query,
             )
-        };
-
-        let (embed_timed, lexical_timed) = if is_async_embedder {
-            let start_embed = Instant::now();
-            let embed_res = embed_fast().await;
-            let embed_elapsed = start_embed.elapsed();
-
-            let lex_res = if embed_res
-                .as_ref()
-                .is_err_and(terminal_query_embedding_error)
-            {
-                (None, Duration::ZERO)
-            } else if let Some(lex) = self.lexical.as_ref() {
-                let start_lex = Instant::now();
-                let res = lex
+            .await;
+            (result, start.elapsed())
+        });
+        let mut lexical_future = std::pin::pin!(async {
+            if let Some(lex) = self.lexical.as_ref() {
+                let start = Instant::now();
+                let result = lex
                     .search_candidates(cx, &lexical_query, lexical_budget)
                     .await;
-                (Some(res), start_lex.elapsed())
+                (Some(result), start.elapsed())
             } else {
                 (None, Duration::ZERO)
-            };
-
-            ((embed_res, embed_elapsed), lex_res)
-        } else {
-            // Run embedding and lexical search in parallel via rayon::join.
-            // Both trait methods are sync-in-async (complete on first poll), so
-            // rayon gives true thread-level parallelism without an async runtime.
-            rayon::join(
-                || {
-                    let start = Instant::now();
-                    let result = poll_immediate(Box::pin(embed_fast()))
-                        .unwrap_or_else(|| {
-                            Err(SearchError::EmbeddingFailed {
-                                model: self.fast_embedder.id().to_owned(),
-                                source: "embedder returned Pending; only sync-in-async embedders are supported in the rayon path".into(),
-                            })
-                        });
-                    (result, start.elapsed())
-                },
-                || {
-                    self.lexical.as_ref().map_or_else(
-                        || (None, Duration::ZERO),
-                        |lex| {
-                            let start = Instant::now();
-                            let result = poll_immediate(lex.search_candidates(
-                                cx,
-                                &lexical_query,
-                                lexical_budget,
-                            ))
-                            .unwrap_or_else(|| {
-                                    Err(SearchError::SubsystemError {
-                                        subsystem: "lexical",
-                                        source: "lexical search returned Pending; only sync-in-async implementations are supported in the rayon path".into(),
-                                    })
-                                });
-                            (Some(result), start.elapsed())
-                        },
-                    )
-                },
-            )
-        };
+            }
+        });
+        let mut embed_timed = None;
+        let mut lexical_timed = None;
+        let (embed_timed, lexical_timed) = std::future::poll_fn(|task_cx| {
+            if embed_timed.is_none()
+                && let std::task::Poll::Ready(result) =
+                    std::future::Future::poll(embed_future.as_mut(), task_cx)
+            {
+                embed_timed = Some(result);
+            }
+            if embed_timed.as_ref().is_some_and(|(result, _)| {
+                result.as_ref().is_err_and(terminal_query_embedding_error)
+            }) {
+                return std::task::Poll::Ready((
+                    embed_timed.take().expect("terminal embedding output is present"),
+                    (None, Duration::ZERO),
+                ));
+            }
+            if lexical_timed.is_none()
+                && let std::task::Poll::Ready(result) =
+                    std::future::Future::poll(lexical_future.as_mut(), task_cx)
+            {
+                lexical_timed = Some(result);
+            }
+            if embed_timed.is_some() && lexical_timed.is_some() {
+                std::task::Poll::Ready((
+                    embed_timed.take().expect("completed embedding output is present"),
+                    lexical_timed.take().expect("completed lexical output is present"),
+                ))
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
 
         let (fast_embed_result, fast_embed_elapsed) = embed_timed;
         metrics.fast_embed_ms = fast_embed_elapsed.as_secs_f64() * 1000.0;

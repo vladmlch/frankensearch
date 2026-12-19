@@ -370,22 +370,3 @@ pub(super) fn contains_term_with_word_boundaries(text: &str, term: &str) -> bool
     }
     false
 }
-
-/// Poll an immediately-ready future to completion without an async runtime.
-///
-/// All frankensearch `Embedder::embed` and `LexicalRead::search` implementations
-/// are synchronous code wrapped in `Box::pin(async move { ... })` — they complete
-/// on the first poll. This helper exploits that property to call them from
-/// synchronous contexts (e.g., `rayon::join` threads).
-///
-/// Returns `None` if the future is not immediately ready (i.e., yields `Pending`).
-pub(super) fn poll_immediate<T>(
-    mut fut: std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + '_>>,
-) -> Option<T> {
-    let waker = std::task::Waker::noop();
-    let mut cx = std::task::Context::from_waker(waker);
-    match fut.as_mut().poll(&mut cx) {
-        std::task::Poll::Ready(val) => Some(val),
-        std::task::Poll::Pending => None,
-    }
-}
