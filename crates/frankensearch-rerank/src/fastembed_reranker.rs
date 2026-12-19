@@ -199,25 +199,13 @@ impl SyncRerank for FastEmbedReranker {
             })?;
         drop(model);
 
-        // Convert to RerankScore in original document order
-        let mut scores: Vec<RerankScore> = documents
-            .iter()
-            .enumerate()
-            .map(|(i, doc)| RerankScore {
-                doc_id: doc.doc_id.clone(),
-                score: 0.0,
-                original_rank: i,
-                raw_logit: None,
-            })
-            .collect();
-
-        for result in rerank_results {
-            if result.index < scores.len() {
-                scores[result.index].score = result.score;
-            }
-        }
-
-        Ok(scores)
+        validate_rerank_results(
+            &self.id,
+            documents,
+            rerank_results
+                .into_iter()
+                .map(|result| (result.index, result.score)),
+        )
     }
 
     fn id(&self) -> &str {
@@ -233,9 +221,106 @@ impl SyncRerank for FastEmbedReranker {
     }
 }
 
+fn validate_rerank_results(
+    model_id: &str,
+    documents: &[RerankDocument],
+    results: impl ExactSizeIterator<Item = (usize, f32)>,
+) -> SearchResult<Vec<RerankScore>> {
+    let invalid = |reason: String| SearchError::RerankFailed {
+        model: model_id.to_owned(),
+        source: reason.into(),
+    };
+    if results.len() != documents.len() {
+        return Err(invalid(format!(
+            "fastembed returned {} scores for {} documents",
+            results.len(),
+            documents.len()
+        )));
+    }
+    let mut scores: Vec<RerankScore> = documents
+        .iter()
+        .enumerate()
+        .map(|(index, doc)| RerankScore {
+            doc_id: doc.doc_id.clone(),
+            score: 0.0,
+            original_rank: index,
+            raw_logit: None,
+        })
+        .collect();
+    let mut seen = vec![false; documents.len()];
+    for (index, score) in results {
+        if index >= scores.len() {
+            return Err(invalid(format!(
+                "fastembed returned out-of-range index {index}"
+            )));
+        }
+        if seen[index] {
+            return Err(invalid(format!("fastembed returned duplicate index {index}")));
+        }
+        if !score.is_finite() {
+            return Err(invalid(format!(
+                "fastembed returned non-finite score at index {index}"
+            )));
+        }
+        seen[index] = true;
+        scores[index].score = score;
+    }
+    if seen.iter().any(|&present| !present) {
+        return Err(invalid("fastembed omitted a document score".to_owned()));
+    }
+    Ok(scores)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn documents() -> [RerankDocument; 2] {
+        [
+            RerankDocument {
+                doc_id: "first".to_owned(),
+                text: "first text".to_owned(),
+            },
+            RerankDocument {
+                doc_id: "second".to_owned(),
+                text: "second text".to_owned(),
+            },
+        ]
+    }
+
+    #[test]
+    fn fastembed_scores_require_a_complete_finite_permutation() {
+        for results in [
+            vec![(0, 0.5)],
+            vec![(0, 0.5), (1, 0.3), (0, 0.2)],
+            vec![(0, 0.5), (0, 0.3)],
+            vec![(0, 0.5), (2, 0.3)],
+            vec![(0, f32::NAN), (1, 0.3)],
+            vec![(0, 0.5), (1, f32::INFINITY)],
+            vec![(0, f32::NEG_INFINITY), (1, 0.3)],
+        ] {
+            assert!(matches!(
+                validate_rerank_results(RERANKER_ID, &documents(), results.into_iter()),
+                Err(SearchError::RerankFailed { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn fastembed_scores_restore_original_document_order() {
+        let scores = validate_rerank_results(
+            RERANKER_ID,
+            &documents(),
+            [(1, 0.75), (0, 0.25)].into_iter(),
+        )
+        .expect("complete out-of-order scores");
+        assert_eq!(scores[0].doc_id, "first");
+        assert_eq!(scores[0].original_rank, 0);
+        assert_eq!(scores[0].score.to_bits(), 0.25_f32.to_bits());
+        assert_eq!(scores[1].doc_id, "second");
+        assert_eq!(scores[1].original_rank, 1);
+        assert_eq!(scores[1].score.to_bits(), 0.75_f32.to_bits());
+    }
 
     #[test]
     fn reranker_missing_files_returns_error() {
