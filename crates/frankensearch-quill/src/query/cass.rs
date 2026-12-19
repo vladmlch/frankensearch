@@ -553,7 +553,16 @@ impl CassQueryParser {
             .map(|term| term.trim_matches('*').to_lowercase())
             .filter(|term| !term.is_empty())
             .collect::<Vec<_>>();
-        if terms.len() <= 1 || terms.iter().any(|term| term.chars().any(is_cass_cjk)) {
+        if terms.len() == 1 && !terms[0].chars().any(is_cass_cjk) {
+            return Query::term(
+                Vec::from([
+                    QueryField::new(self.fields.title, 1.0),
+                    QueryField::new(self.fields.content, 1.0),
+                ]),
+                terms[0].clone(),
+            );
+        }
+        if terms.is_empty() || terms.iter().any(|term| term.chars().any(is_cass_cjk)) {
             return self.lower_compound(&terms);
         }
         Query::phrase(

@@ -124,8 +124,8 @@ fn deep_window_content(probe: &str) -> String {
 /// gram, and `docker` silently missed it. The two-arm lowering (fork
 /// cass-prefix-expansion) adds the leaf-local `docker*` glob over the
 /// unwindowed `content` field, so the deep-window document must now be
-/// a hit for the bare term, the explicit prefix, and the quoted single
-/// term alike — and a term absent from the document must stay absent.
+/// a hit for the bare term and explicit prefix. A quoted single term
+/// remains exact and must not match that expansion.
 #[test]
 fn bare_term_finds_a_deep_window_prefix_match() {
     let content = deep_window_content("dockerfile");
@@ -161,7 +161,7 @@ fn bare_term_finds_a_deep_window_prefix_match() {
         let parser = crate::query::CassQueryParser::new(crate::schema::CASS_SEMANTIC_SCHEMA)
             .expect("build the CASS parser");
         let filters = crate::query::CassQueryFilters::default();
-        for raw in ["docker", "docker*", "\"docker\""] {
+        for raw in ["docker", "docker*"] {
             let parsed = parser.parse(raw, &filters);
             let result = reader
                 .search_preparsed_paginated(&cx, &parsed.query, 10, 0, true)
@@ -172,6 +172,11 @@ fn bare_term_finds_a_deep_window_prefix_match() {
                 "the deep-window dockerfile must be found by {raw:?}"
             );
         }
+        let quoted = parser.parse("\"docker\"", &filters);
+        let quoted_result = reader
+            .search_preparsed_paginated(&cx, &quoted.query, 10, 0, true)
+            .expect("search a quoted exact term");
+        assert_eq!(quoted_result.total_count, Some(0));
         let parsed = parser.parse("kubernetes", &filters);
         let result = reader
             .search_preparsed_paginated(&cx, &parsed.query, 10, 0, true)
@@ -181,6 +186,52 @@ fn bare_term_finds_a_deep_window_prefix_match() {
             Some(0),
             "an absent term must not match the deep-window document"
         );
+    });
+}
+
+#[test]
+fn quoted_single_term_matches_exact_title_and_content_only() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let directory = tempfile::tempdir().expect("quoted term directory");
+        let index = crate::index::QuillIndex::create_with_schema(
+            &cx,
+            directory.path(),
+            crate::schema::CASS_SEMANTIC_SCHEMA,
+            crate::QuillConfig::default(),
+        )
+        .await
+        .expect("create quoted term index");
+        let documents = [
+            sample_document("exact-title", 0, "claude", "docker", "unrelated"),
+            sample_document("exact-content", 1, "claude", "unrelated", "docker"),
+            sample_document("variant", 2, "claude", "dockerfile", "dockerfile"),
+        ]
+        .map(|document| document.to_schema_document());
+        index
+            .index_schema_documents(&cx, &documents)
+            .await
+            .expect("ingest quoted term corpus");
+        index.commit(&cx).await.expect("publish quoted term corpus");
+        let reader = crate::index::QuillSearchIndex::open_with_schema(
+            &cx,
+            directory.path(),
+            crate::schema::CASS_SEMANTIC_SCHEMA,
+            crate::QuillConfig::default(),
+        )
+        .await
+        .expect("open quoted term corpus");
+        let parser = crate::query::CassQueryParser::new(crate::schema::CASS_SEMANTIC_SCHEMA)
+            .expect("CASS parser");
+        for (raw, expected) in [("\"docker\"", 2_u64), ("docker", 3)] {
+            let parsed = parser.parse(raw, &crate::query::CassQueryFilters::default());
+            let page = reader
+                .search_preparsed_paginated(&cx, &parsed.query, 10, 0, true)
+                .expect("run quoted/bare query");
+            assert_eq!(page.total_count, Some(expected), "query {raw}");
+            if raw.starts_with('"') {
+                assert!(page.hits.iter().all(|hit| hit.document_id.starts_with("exact-")));
+            }
+        }
     });
 }
 

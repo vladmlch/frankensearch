@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "contract_version": "1.0.4-cass-prefix-expansion",
+  "contract_version": "1.0.5-cass-exact-quoted-term",
   "oracle": {
     "engine": "tantivy",
     "version": "0.27.0",
@@ -2407,41 +2407,16 @@
       "parser": "cass",
       "input": "\"auth\"",
       "expected_ast": {
-        "type": "Boolean",
-        "operator": "OR",
-        "children": [
+        "type": "Term",
+        "text": "auth",
+        "fields": [
           {
-            "occur": "Should",
-            "query": {
-              "type": "Term",
-              "text": "auth",
-              "fields": [
-                {
-                  "name": "title",
-                  "boost": 1.0
-                },
-                {
-                  "name": "content",
-                  "boost": 1.0
-                },
-                {
-                  "name": "title_prefix",
-                  "boost": 1.0
-                },
-                {
-                  "name": "content_prefix",
-                  "boost": 1.0
-                }
-              ]
-            }
+            "name": "title",
+            "boost": 1.0
           },
           {
-            "occur": "Should",
-            "query": {
-              "type": "Glob",
-              "pattern": "auth*",
-              "fields": ["content"]
-            }
+            "name": "content",
+            "boost": 1.0
           }
         ]
       }
