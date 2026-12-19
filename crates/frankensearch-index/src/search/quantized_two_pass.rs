@@ -35,7 +35,8 @@ impl VectorIndex {
     ///
     /// Returns `SearchError::DimensionMismatch` when `query.len()` does not
     /// match index dimensionality, and `SearchError::IndexCorrupted` for
-    /// malformed slab data.
+    /// malformed slab data. The quantized path rejects non-finite query
+    /// components with `SearchError::InvalidConfig`.
     pub fn search_top_k_int8_two_pass(
         &self,
         query: &[f32],
@@ -120,7 +121,7 @@ impl VectorIndex {
             .saturating_mul(candidate_multiplier.max(1))
             .min(count)
             .max(k.min(count));
-        let query_i8 = quantize_i8_query(query);
+        let query_i8 = quantize_i8_query(query)?;
         // Per-query bias `128·Σq` for the `MADDUBS` pass-1 kernel; unused (0) otherwise.
         let q_bias128 = if MADDUBS {
             maddubs_query_bias(&query_i8, dim)
@@ -397,7 +398,8 @@ impl VectorIndex {
     ///
     /// Returns `SearchError::DimensionMismatch` when `query.len()` does not
     /// match index dimensionality, and `SearchError::IndexCorrupted` for
-    /// malformed slab data.
+    /// malformed slab data. The quantized path rejects non-finite query
+    /// components with `SearchError::InvalidConfig`.
     pub fn search_top_k_4bit_two_pass(
         &self,
         query: &[f32],
@@ -425,7 +427,7 @@ impl VectorIndex {
             .saturating_mul(candidate_multiplier.max(1))
             .min(count)
             .max(k.min(count));
-        let query_packed = pack_4bit_query(query);
+        let query_packed = pack_4bit_query(query)?;
         let query_prepared = prepare_4bit_query(&query_packed);
         let slab = self.nibbles_slab();
 

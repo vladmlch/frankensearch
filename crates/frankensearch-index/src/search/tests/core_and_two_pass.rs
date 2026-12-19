@@ -10,6 +10,34 @@ use super::super::*;
 use super::{create_rows, hit_ids, temp_index_path, write_index};
 
 #[test]
+fn quantized_two_pass_rejects_non_finite_queries() {
+    let path = temp_index_path("two-pass-non-finite-query");
+    write_index(&path, &[("doc", vec![1.0, 0.0])]).expect("write finite corpus");
+    let index = VectorIndex::open(&path).expect("open finite corpus");
+    for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for query in [[non_finite, 1.0], [1.0, non_finite]] {
+            for result in [
+                index.search_top_k_int8_two_pass(&query, 1, 1),
+                index.search_top_k_4bit_two_pass(&query, 1, 1),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(SearchError::InvalidConfig { field, .. }) if field == "query"
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        quantize_i8_query(&[0.0, 0.0]).expect("zero int8 query"),
+        [0, 0]
+    );
+    assert_eq!(
+        pack_4bit_query(&[0.0, 0.0]).expect("zero 4-bit query"),
+        [0]
+    );
+}
+
+#[test]
 #[allow(clippy::cast_sign_loss)] // deterministic non-negative fixture mixing
 fn int8_two_pass_keep_all_matches_exact() {
     // With a multiplier large enough to retain every record, pass-1 keeps all

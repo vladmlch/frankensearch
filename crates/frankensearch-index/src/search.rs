@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::OnceLock;
 
-use frankensearch_core::VectorHit;
+use frankensearch_core::{SearchError, SearchResult, VectorHit};
 use frankensearch_core::config::ZeroSignalReason;
 
 mod quantized_two_pass;
@@ -175,16 +175,31 @@ fn retain_int8_candidate(
 /// Quantize an f32 query to int8 using its own max-abs scale (a per-query constant
 /// that does not change the dot-product ranking).
 #[allow(clippy::cast_possible_truncation)] // round()+clamp() bounds the f32->i8 cast
-fn quantize_i8_query(query: &[f32]) -> Vec<i8> {
-    let max_abs = query.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+fn quantize_i8_query(query: &[f32]) -> SearchResult<Vec<i8>> {
+    let max_abs = finite_query_max_abs(query)?;
     if max_abs <= 0.0 {
-        return vec![0; query.len()];
+        return Ok(vec![0; query.len()]);
     }
     let scale = 127.0 / max_abs;
-    query
+    Ok(query
         .iter()
         .map(|&x| (x * scale).round().clamp(-127.0, 127.0) as i8)
-        .collect()
+        .collect())
+}
+
+fn finite_query_max_abs(query: &[f32]) -> SearchResult<f32> {
+    let mut max_abs = 0.0_f32;
+    for &value in query {
+        if !value.is_finite() {
+            return Err(SearchError::InvalidConfig {
+                field: "query".to_owned(),
+                value: "<contains non-finite values>".to_owned(),
+                reason: "query vector must be finite".to_owned(),
+            });
+        }
+        max_abs = max_abs.max(value.abs());
+    }
+    Ok(max_abs)
 }
 
 /// Quantize one component to a signed 4-bit nibble (`[-7, 7]`, 4-bit two's
@@ -199,8 +214,8 @@ fn nibble_of(value: f32, scale: f32) -> u8 {
 /// Pack an f32 query into signed 4-bit nibbles, 2 dims/byte (low = even dim, high =
 /// odd dim), using the query's own max-abs scale (a per-query constant that does not
 /// change the dot-product ranking). Matches `pack_4bit_f16_bytes`.
-fn pack_4bit_query(query: &[f32]) -> Vec<u8> {
-    let max_abs = query.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+fn pack_4bit_query(query: &[f32]) -> SearchResult<Vec<u8>> {
+    let max_abs = finite_query_max_abs(query)?;
     let scale = if max_abs > 1e-9 { 7.0 / max_abs } else { 0.0 };
     let mut packed = vec![0_u8; query.len().div_ceil(2)];
     for (d, &x) in query.iter().enumerate() {
@@ -211,7 +226,7 @@ fn pack_4bit_query(query: &[f32]) -> Vec<u8> {
             packed[d / 2] |= nib << 4;
         }
     }
-    packed
+    Ok(packed)
 }
 
 pub(crate) const fn score_key(score: f32) -> f32 {
