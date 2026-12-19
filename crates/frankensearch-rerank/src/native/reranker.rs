@@ -16,6 +16,22 @@ use super::{
     SAFETENSORS_PRIMARY, TOKENIZER_JSON, rerank_err,
 };
 
+pub(super) fn configure_tokenizer(tokenizer: &mut Tokenizer, path: &Path) -> SearchResult<()> {
+    // The native attention path consumes token IDs without a padding mask.
+    // Never inherit fixed padding from a downloaded tokenizer.json.
+    tokenizer.with_padding(None);
+    tokenizer
+        .with_truncation(Some(tokenizers::TruncationParams {
+            max_length: DEFAULT_MAX_LENGTH,
+            ..Default::default()
+        }))
+        .map_err(|error| SearchError::ModelLoadFailed {
+            path: path.to_path_buf(),
+            source: format!("failed to enable truncation: {error}").into(),
+        })?;
+    Ok(())
+}
+
 /// Pure-Rust frankentorch cross-encoder reranker.
 ///
 /// Clones share the loaded model and serialize inference. For async
@@ -73,15 +89,7 @@ impl NativeReranker {
                 path: tok_path.clone(),
                 source: format!("tokenizer load failed: {e}").into(),
             })?;
-        tokenizer
-            .with_truncation(Some(tokenizers::TruncationParams {
-                max_length: DEFAULT_MAX_LENGTH,
-                ..Default::default()
-            }))
-            .map_err(|e| SearchError::ModelLoadFailed {
-                path: tok_path.clone(),
-                source: format!("failed to enable truncation: {e}").into(),
-            })?;
+        configure_tokenizer(&mut tokenizer, &tok_path)?;
 
         let weights_path = {
             let primary = dir.join(SAFETENSORS_PRIMARY);

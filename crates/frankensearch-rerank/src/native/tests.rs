@@ -12,6 +12,23 @@ use super::reranker::NativeReranker;
 use super::weights::{LinearPrecision, LinearWeights, decode_f32_le};
 use super::{SAFETENSORS_FALLBACK, SAFETENSORS_PRIMARY, TOKENIZER_JSON};
 
+#[test]
+fn native_reranker_disables_serialized_padding_and_keeps_truncation() {
+    let mut tokenizer = tokenizers::Tokenizer::new(tokenizers::models::bpe::BPE::default());
+    tokenizer.with_padding(Some(tokenizers::PaddingParams {
+        strategy: tokenizers::PaddingStrategy::Fixed(512),
+        ..Default::default()
+    }));
+    assert!(tokenizer.get_padding().is_some());
+    super::reranker::configure_tokenizer(&mut tokenizer, Path::new("tokenizer.json"))
+        .expect("configure native tokenizer");
+    assert!(tokenizer.get_padding().is_none());
+    assert_eq!(
+        tokenizer.get_truncation().map(|params| params.max_length),
+        Some(super::DEFAULT_MAX_LENGTH)
+    );
+}
+
 // Explicit producer qualification, not a promise about every GNU libc or
 // x86 CPU. Run on the retained GNU x86 producer with its resolved expf
 // implementation and executable provenance recorded by the RCH driver.
