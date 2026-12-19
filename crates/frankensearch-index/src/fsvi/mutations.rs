@@ -405,6 +405,7 @@ impl VectorIndex {
 
         // BEST-EFFORT: Tombstone the old main index entries so they don't pollute the top-K heap.
         // If this crashes before completing, it's fine; they will be resolved out later (though they might steal a top-K slot temporarily).
+        let mut tombstoned_main = false;
         for entry in &wal_entries {
             let hash = entry.doc_id_hash;
             if let Ok(Some(mut index)) = self.find_first_hash_match(hash) {
@@ -437,8 +438,9 @@ impl VectorIndex {
                                             "WAL replay: failed to tombstone superseded record; \
                                              duplicate may persist until next compaction"
                                         );
+                                    } else {
+                                        tombstoned_main = true;
                                     }
-                                    break;
                                 }
                             }
                         }
@@ -446,6 +448,17 @@ impl VectorIndex {
                         break;
                     }
                 }
+            }
+        }
+        if tombstoned_main {
+            // The WAL append is already acknowledged durably. Metadata refresh
+            // stays best-effort, but every changed main file invalidates its FEC.
+            remove_durability_sidecar(&self.path);
+            if let Err(error) = self.touch_main_file() {
+                tracing::warn!(
+                    error = %error,
+                    "failed to refresh the FSVI timestamp after WAL supersession"
+                );
             }
         }
 

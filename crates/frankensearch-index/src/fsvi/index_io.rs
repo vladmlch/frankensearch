@@ -16,7 +16,7 @@ use crate::warmup::{self, WarmUpConfig, WarmUpStrategy};
 use super::codec::sync_parent_directory;
 use super::codec::{
     fnv1a_hash, index_corrupted, is_tombstoned_flags, map_lock_error, next_generation,
-    reserve_f16_destination, temporary_output_path, validate_header_string,
+    remove_durability_sidecar, reserve_f16_destination, temporary_output_path, validate_header_string,
 };
 use super::header::{parse_header, parse_v2_header, read_header_for_inspection};
 use super::mutations::VectorIndexWriter;
@@ -495,6 +495,7 @@ impl VectorIndex {
             path.disable_cleanup(true);
             return Err(SearchError::Io(error));
         }
+        remove_durability_sidecar(path);
         #[cfg(unix)]
         sync_parent_directory(path)?;
 

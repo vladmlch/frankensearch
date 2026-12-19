@@ -260,9 +260,14 @@ fn install_replacement_with_carried_generation_supersedes_stale_wal() {
         .write_record("main-new", &[0.0, 0.0, 1.0, 0.0])
         .expect("write replacement record");
     replacement_writer.finish().expect("finish replacement");
+    let mut fec_name = path.as_os_str().to_os_string();
+    fec_name.push(".fec");
+    let fec_path = PathBuf::from(fec_name);
+    fs::write(&fec_path, b"prior generation parity").expect("stale FEC fixture");
 
     let installed = VectorIndex::install_replacement(&path, &replacement_path)
         .expect("carried-generation replacement installs");
+    assert!(!fec_path.exists(), "replacement must invalidate old FEC bytes");
     assert_eq!(installed.record_count(), 1);
     assert_eq!(
         installed.wal_record_count(),
@@ -531,6 +536,36 @@ fn wal_entries_rank_correctly_against_main() {
 
     std::fs::remove_file(&path).ok();
     std::fs::remove_file(wal::wal_path_for(&path)).ok();
+}
+
+#[test]
+fn append_supersession_tombstones_all_main_duplicates_and_invalidates_fec() {
+    let path = temp_index_path("wal-all-main-duplicates");
+    let mut writer = VectorIndex::create(&path, "test", 4).expect("writer");
+    for _ in 0..3 {
+        writer
+            .write_record("duplicate", &[1.0, 0.0, 0.0, 0.0])
+            .expect("write duplicate main row");
+    }
+    writer.finish().expect("finish duplicate main rows");
+    let mut index = VectorIndex::open(&path).expect("open duplicates");
+    assert_eq!(index.record_count(), 3);
+    let mut fec_name = path.as_os_str().to_os_string();
+    fec_name.push(".fec");
+    let fec_path = PathBuf::from(fec_name);
+    fs::write(&fec_path, b"prior main parity").expect("stale FEC fixture");
+    index
+        .append("duplicate", &[0.0, 1.0, 0.0, 0.0])
+        .expect("append replacement");
+    assert_eq!(index.tombstone_count(), 3);
+    assert!(!fec_path.exists());
+    drop(index);
+    let reopened = VectorIndex::open(&path).expect("reopen updated index");
+    let hits = reopened
+        .search_top_k(&[0.0, 1.0, 0.0, 0.0], 10, None)
+        .expect("search updated index");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].doc_id, "duplicate");
 }
 
 #[test]
