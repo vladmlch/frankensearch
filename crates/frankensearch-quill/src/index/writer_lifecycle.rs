@@ -875,6 +875,15 @@ impl QuillWriterState {
         compact_span.record("output_bytes", report.output_bytes);
         if report.changed() {
             let authority = self.proven_authority_snapshot()?;
+            let next_seal_seq = authority
+                .segments()
+                .iter()
+                .map(|segment| segment.manifest().seal_seq)
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(|| invalid_state("seal sequence exhausted after compaction"))?
+                .max(self.next_seal_seq);
             let prepared_publication = self
                 .published_snapshot
                 .prepare_sealed_manifest(self.schema, &authority.loaded_manifest().manifest)?;
@@ -883,13 +892,7 @@ impl QuillWriterState {
                 Arc::new(authority.clone()),
                 prepared_publication,
             )?;
-            self.next_seal_seq = self
-                .authority_snapshot()?
-                .segments()
-                .iter()
-                .map(|segment| segment.manifest().seal_seq)
-                .max()
-                .unwrap_or(0);
+            self.next_seal_seq = next_seal_seq;
         }
         Ok(report)
     }

@@ -1,6 +1,71 @@
 use super::*;
 
 #[test]
+fn compaction_then_commit_keeps_seal_sequences_monotonic() {
+    run_with_blocking_cx(|cx| async move {
+        for delete_all in [false, true] {
+            let directory = tempfile::tempdir().expect("compaction sequence directory");
+            let mut index = QuillIndex::create(&cx, directory.path(), deterministic_config())
+                .await
+                .expect("create compaction sequence index");
+            index
+                .index_documents(
+                    &cx,
+                    &[
+                        IndexableDocument::new("keep", "beforecompaction"),
+                        IndexableDocument::new("delete", "beforecompaction"),
+                    ],
+                )
+                .await
+                .expect("ingest initial documents");
+            index.commit(&cx).await.expect("commit initial segment");
+            let next_before = index.writer_mut().next_seal_seq;
+            let deleted = if delete_all {
+                vec!["keep", "delete"]
+            } else {
+                vec!["delete"]
+            };
+            index
+                .delete_documents(&cx, &deleted)
+                .await
+                .expect("publish tombstones");
+            let report = index
+                .compact(&cx, CompactionPolicy::default())
+                .await
+                .expect("compact tombstoned segment");
+            assert!(report.changed());
+            let retained_max = index
+                .snapshot()
+                .expect("compacted snapshot")
+                .segments()
+                .iter()
+                .map(|segment| segment.manifest().seal_seq)
+                .max()
+                .unwrap_or(0);
+            let next_after = index.writer_mut().next_seal_seq;
+            assert!(next_after >= next_before);
+            assert!(next_after > retained_max);
+            index
+                .index_documents(&cx, &[IndexableDocument::new("after", "aftercompaction")])
+                .await
+                .expect("ingest after compaction");
+            index.commit(&cx).await.expect("commit after compaction");
+            drop(index);
+            let reopened = QuillIndex::open(&cx, directory.path(), deterministic_config())
+                .await
+                .expect("reopen after compaction and commit");
+            assert_eq!(
+                reopened
+                    .collect_docids(&cx, "aftercompaction")
+                    .expect("search appended document")
+                    .len(),
+                1
+            );
+        }
+    });
+}
+
+#[test]
 fn compaction_preserves_q1_docids_and_live_query_identity() {
     run_with_blocking_cx(|cx| async move {
         let deleted = [1_u32, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23];
