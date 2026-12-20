@@ -29,10 +29,10 @@
 //! truncation is a runtime operation.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use frankensearch_core::config::ZeroSignalReason;
-use frankensearch_core::filter::SearchFilter;
+use frankensearch_core::filter::{ExcludeDocIdsFilter, SearchFilter};
 use frankensearch_core::{SearchError, SearchResult, VectorHit};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -315,10 +315,22 @@ impl VectorIndex {
         let rescore_dims = config.effective_rescore_dims(dim);
         let rescore_top_k = config.effective_rescore_top_k(limit);
 
-        // Phase 1: truncated scan.
+        // Phase 1: truncated scan. WAL-superseded main rows are excluded as a
+        // visibility predicate before they can occupy a rescoring slot; the
+        // replacement WAL rows themselves still use the caller's original filter.
+        let visible_main_filter;
+        let main_filter = if self.wal_entries.is_empty() {
+            filter
+        } else {
+            visible_main_filter = ExcludeDocIdsFilter::new(
+                filter,
+                self.wal_entries.iter().map(|entry| entry.doc_id.as_str()),
+            );
+            Some(&visible_main_filter as &dyn SearchFilter)
+        };
         let query_truncated = &query[..search_dims];
         let mut heap =
-            self.mrl_truncated_scan(query_truncated, rescore_top_k, search_dims, filter)?;
+            self.mrl_truncated_scan(query_truncated, rescore_top_k, search_dims, main_filter)?;
 
         // Also scan WAL entries.
         self.mrl_scan_wal_truncated(
@@ -345,32 +357,21 @@ impl VectorIndex {
             });
         }
 
-        // Select top `limit` from rescored candidates. Strict total order (score
-        // `total_cmp`, then unique `index` tiebreak) → `sort_unstable_by` is
-        // bit-identical to a stable sort and drops the mergesort scratch alloc.
-        // Same lever as the exact-search winners sort (`winners_sort` bench,
-        // ~1.16–1.47×; identical `score`+`index` comparator).
+        // Order every rescored candidate, then resolve visibility and public
+        // doc_id ownership before applying `limit`. Truncating physical entries
+        // first would let a duplicate or stale main row steal a visible slot.
+        // The candidate set itself remains bounded by `rescore_top_k`.
         let by_score_index = |a: &MrlHeapEntry, b: &MrlHeapEntry| {
             nan_safe(b.score)
                 .total_cmp(&nan_safe(a.score))
                 .then_with(|| a.index.cmp(&b.index))
         };
-        // For a large candidate set, partition to the top `limit` in O(n) and sort
-        // only those, instead of a full O(n log n) sort of everything we then discard.
-        // Byte-identical (strict total order ⇒ the top-`limit` partition is unique).
-        // Gated by `SELECT_NTH_MIN` so small sets — where a full sort is already fast
-        // and `select_nth`'s constant factors can dominate (an n-dependent effect
-        // measured on small reranked windows) — keep the original full-sort path.
-        const SELECT_NTH_MIN: usize = 256;
-        if limit < rescored.len() && rescored.len() >= SELECT_NTH_MIN {
-            rescored.select_nth_unstable_by(limit, by_score_index);
-            rescored.truncate(limit);
-        }
         rescored.sort_unstable_by(by_score_index);
-        rescored.truncate(limit);
 
-        // Resolve doc_ids.
-        let hits = self.resolve_mrl_hits(&rescored)?;
+        // Resolve doc_ids, suppress shadowed rows, deduplicate, and only then
+        // apply the caller's limit.
+        let mut hits = self.resolve_mrl_hits(&rescored)?;
+        hits.truncate(limit);
 
         let zero_signal = self.classify_mrl_empty(&hits, limit, filter.is_some());
         let stats = MrlSearchStats {
@@ -545,6 +546,10 @@ impl VectorIndex {
         search_dims: usize,
         filter: Option<&dyn SearchFilter>,
     ) -> SearchResult<()> {
+        // Multiple WAL versions are one public document. Keep only the best
+        // truncated representative before bounded candidate selection so an
+        // older version cannot displace another document's rescoring slot.
+        let mut best_by_doc_id = HashMap::with_capacity(self.wal_entries.len());
         for (idx, entry) in self.wal_entries.iter().enumerate() {
             if let Some(f) = filter {
                 if let Some(matches) = f.matches_doc_id_hash(entry.doc_id_hash, None) {
@@ -566,14 +571,21 @@ impl VectorIndex {
                 continue;
             }
 
-            insert_mrl_candidate(
-                heap,
-                MrlHeapEntry {
-                    index: to_wal_index(idx),
-                    score,
-                },
-                limit,
-            );
+            let candidate = MrlHeapEntry {
+                index: to_wal_index(idx),
+                score,
+            };
+            best_by_doc_id
+                .entry(entry.doc_id.as_str())
+                .and_modify(|current: &mut MrlHeapEntry| {
+                    if score > current.score {
+                        *current = candidate;
+                    }
+                })
+                .or_insert(candidate);
+        }
+        for candidate in best_by_doc_id.into_values() {
+            insert_mrl_candidate(heap, candidate, limit);
         }
         Ok(())
     }
@@ -630,11 +642,20 @@ impl VectorIndex {
     }
 
     fn resolve_mrl_hits(&self, entries: &[MrlHeapEntry]) -> SearchResult<Vec<VectorHit>> {
+        let wal_hashes: HashSet<u64> = self
+            .wal_entries
+            .iter()
+            .map(|entry| entry.doc_id_hash)
+            .collect();
+        let mut seen_doc_ids = HashSet::with_capacity(entries.len());
         let mut hits = Vec::with_capacity(entries.len());
         for entry in entries {
             if is_wal_index(entry.index) {
                 let wal_idx = from_wal_index(entry.index);
                 let wal_entry = &self.wal_entries[wal_idx];
+                if !seen_doc_ids.insert(wal_entry.doc_id.clone()) {
+                    continue;
+                }
                 let virtual_index = self.record_count().saturating_add(wal_idx);
                 let index_u32 =
                     u32::try_from(virtual_index).map_err(|_| SearchError::InvalidConfig {
@@ -651,13 +672,24 @@ impl VectorIndex {
                 if self.is_deleted(entry.index) {
                     continue;
                 }
+                let record = self.record_at(entry.index)?;
+                let doc_id = self.doc_id_at(entry.index)?;
+                if wal_hashes.contains(&record.doc_id_hash)
+                    && self.wal_entries.iter().any(|wal_entry| {
+                        wal_entry.doc_id_hash == record.doc_id_hash && wal_entry.doc_id == doc_id
+                    })
+                {
+                    continue;
+                }
+                if !seen_doc_ids.insert(doc_id.to_owned()) {
+                    continue;
+                }
                 let index_u32 =
                     u32::try_from(entry.index).map_err(|_| SearchError::InvalidConfig {
                         field: "index".into(),
                         value: entry.index.to_string(),
                         reason: "index exceeds u32 range".into(),
                     })?;
-                let doc_id = self.doc_id_at(entry.index)?;
                 hits.push(VectorHit {
                     index: index_u32,
                     score: entry.score,
@@ -1216,6 +1248,47 @@ mod tests {
 
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(crate::wal::wal_path_for(&path)).ok();
+    }
+
+    #[test]
+    fn mrl_wal_shadowing_filters_before_rescore_and_dedup_truncation() {
+        let dim = 16;
+        let path = temp_index_path("wal-shadow-pre-topk");
+        let mut stale_main = vec![0.0; dim];
+        stale_main[0] = 1.0;
+        let mut survivor = vec![0.0; dim];
+        survivor[0] = 0.8;
+        write_index(&path, &[("doc-a", stale_main), ("doc-b", survivor)]).expect("write index");
+
+        // Reproduce the crash window directly: the stale main row is still
+        // live in the slab while its replacement exists only in the WAL.
+        let mut live_wal = vec![0.0; dim];
+        live_wal[0] = 0.9;
+        let mut index = VectorIndex::open(&path).expect("open");
+        index.wal_entries.push(crate::wal::WalEntry {
+            doc_id: "doc-a".to_owned(),
+            doc_id_hash: crate::fnv1a_hash(b"doc-a"),
+            embedding: live_wal,
+        });
+
+        let mut query = vec![0.0; dim];
+        query[0] = 1.0;
+        let config = MrlConfig {
+            search_dims: 8,
+            rescore_dims: 0,
+            rescore_top_k: 2,
+        };
+        let hits = index
+            .mrl_search(&query, 2, &config, None)
+            .expect("mrl shadowed search");
+        let doc_ids: Vec<&str> = hits.iter().map(|hit| hit.doc_id.as_str()).collect();
+        assert_eq!(doc_ids, ["doc-a", "doc-b"]);
+        assert!(
+            usize::try_from(hits[0].index).expect("WAL hit index") >= index.record_count(),
+            "the visible doc-a hit must be the WAL replacement, not stale main"
+        );
+
+        std::fs::remove_file(&path).ok();
     }
 
     // ── rescore_top_k = 0 → defaults to 3x limit ────────────────────

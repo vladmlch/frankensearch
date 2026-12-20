@@ -140,34 +140,48 @@ impl TwoTierIndex {
     ) -> SearchResult<Vec<VectorHit>> {
         #[cfg(feature = "ann")]
         if let Some(ann) = &self.fast_ann {
-            // Source-aware HNSW filters tombstones and exact-repairs native
-            // underfill. Request exactly k physical main candidates so
-            // duplicate document IDs consume the same pre-resolution slots as
-            // canonical VectorIndex search; overfetching would incorrectly
-            // backfill lower-ranked public IDs.
-            let (hits, stats) = ann.knn_search_raw_with_stats_against(
-                self.fast_tier(),
-                query_vec,
-                k,
-                self.config.hnsw_ef_search,
-            )?;
-            if let Some(reason) = stats.fallback_reason {
-                let fallback_count = self
-                    .ann_fallback_count
-                    .fetch_add(1, AtomicOrdering::Relaxed)
-                    .saturating_add(1);
-                warn!(
-                    ?reason,
-                    fallback_count,
-                    index_size = stats.index_size,
-                    k_requested = stats.k_requested,
-                    ef_search = stats.ef_search,
-                    search_time_us = stats.search_time_us,
-                    "fast-tier ANN degraded to exact search"
-                );
-            }
+            // WAL supersession is visibility filtering, not post-processing:
+            // overfetch by the bounded number of main rows the resident WAL can
+            // shadow. If repeated physical copies of a shadowed document consume
+            // more slots than that bound, perform one bounded refill to the
+            // complete main-row candidate extent. The source-aware HNSW layer
+            // already exact-repairs tombstone/native underfill when the graph
+            // cannot supply every requested row.
+            let main_rows = self.fast_tier().record_count();
+            let shadow_overfetch = self.fast_tier().wal_entries.len().min(main_rows);
+            let mut candidate_limit = k.saturating_add(shadow_overfetch).min(main_rows);
+            let mut refilled = false;
+            loop {
+                let (ann_hits, stats) = ann.knn_search_raw_with_stats_against(
+                    self.fast_tier(),
+                    query_vec,
+                    candidate_limit,
+                    self.config.hnsw_ef_search,
+                )?;
+                if let Some(reason) = stats.fallback_reason {
+                    let fallback_count = self
+                        .ann_fallback_count
+                        .fetch_add(1, AtomicOrdering::Relaxed)
+                        .saturating_add(1);
+                    warn!(
+                        ?reason,
+                        fallback_count,
+                        index_size = stats.index_size,
+                        k_requested = stats.k_requested,
+                        ef_search = stats.ef_search,
+                        search_time_us = stats.search_time_us,
+                        "fast-tier ANN degraded to exact search"
+                    );
+                }
 
-            return self.resolve_fast_ann_and_wal(hits, query_vec, k);
+                let (hits, visibility_can_displace) =
+                    self.resolve_fast_ann_and_wal(ann_hits, query_vec, k)?;
+                if !visibility_can_displace || refilled || candidate_limit >= main_rows {
+                    return Ok(hits);
+                }
+                candidate_limit = main_rows;
+                refilled = true;
+            }
         }
         let mrl_config = crate::mrl::MrlConfig {
             search_dims: self.config.mrl_search_dims,
@@ -324,37 +338,54 @@ impl TwoTierIndex {
         ann_hits: Vec<VectorHit>,
         query_vec: &[f32],
         k: usize,
-    ) -> SearchResult<Vec<VectorHit>> {
+    ) -> SearchResult<(Vec<VectorHit>, bool)> {
         // HNSW maps compact graph ids to canonical physical VectorIndex rows.
-        // Keep that identity: resolving through doc_id would collapse distinct
-        // physical rows before the canonical result resolver gets to rank them.
+        // Tombstones and WAL-shadowed rows are visibility-filtered HERE, before
+        // any top-k selection or public-ID deduplication. Even a non-finite or
+        // otherwise unscorable resident WAL version shadows its stale main row:
+        // that is the exact-scan crash-window contract.
         let base_index = self.fast_tier().record_count();
+        let wal_doc_ids: HashSet<&str> = self
+            .fast_tier()
+            .wal_entries
+            .iter()
+            .map(|entry| entry.doc_id.as_str())
+            .collect();
         let mut hits = Vec::with_capacity(
             ann_hits
                 .len()
                 .saturating_add(self.fast_tier().wal_entries.len()),
         );
+        let mut seen_shadowed_doc_ids = HashSet::new();
+        let mut visibility_can_displace = false;
         for hit in ann_hits {
-            if let Ok(position) = usize::try_from(hit.index)
-                && position < base_index
-                && !self.fast_tier().is_deleted(position)
-            {
-                hits.push(hit);
+            let Ok(position) = usize::try_from(hit.index) else {
+                continue;
+            };
+            if position >= base_index {
+                continue;
             }
+            if self.fast_tier().is_deleted(position) {
+                visibility_can_displace = true;
+                continue;
+            }
+            if wal_doc_ids.contains(hit.doc_id.as_str()) {
+                // The WAL-length overfetch pays for one stale main row per
+                // shadowed doc_id. Repeated physical copies consume extra slots.
+                if !seen_shadowed_doc_ids.insert(hit.doc_id.clone()) {
+                    visibility_can_displace = true;
+                }
+                continue;
+            }
+            hits.push(hit);
         }
 
-        // Resident WAL entries are not in the native graph. Preserve canonical
-        // `VectorIndex::resolve_sorted_entries` semantics exactly:
-        //
-        // 1. rank the physical main+WAL candidate pool;
-        // 2. retain only the physical top-k;
-        // 3. suppress a main hit when any resident WAL version of its doc_id
-        //    exists (including a non-finite/corrupt version);
-        // 4. deduplicate public doc_ids best-first.
-        //
-        // Suppression must happen after physical top-k selection. Doing it
-        // earlier backfills a lower-ranked hit that canonical exact search
-        // deliberately does not return.
+        // Resident WAL entries are not in the native graph. Choose one best
+        // representative per WAL doc_id before bounded selection so superseded
+        // WAL versions cannot steal slots. Main-slab duplicate rows remain
+        // physical candidates until post-selection public-ID resolution, which
+        // is the canonical exact-search contract for duplicate legacy rows.
+        let mut wal_hits = Vec::with_capacity(self.fast_tier().wal_entries.len());
         for (wal_index, entry) in self.fast_tier().wal_entries.iter().enumerate() {
             let score = dot_product_f32_f32(&entry.embedding, query_vec)?;
             if !score.is_finite() {
@@ -373,7 +404,7 @@ impl TwoTierIndex {
                 value: virtual_index.to_string(),
                 reason: "WAL entry index exceeds u32 range".to_owned(),
             })?;
-            hits.push(VectorHit {
+            wal_hits.push(VectorHit {
                 index,
                 score,
                 doc_id: entry.doc_id.as_str().into(),
@@ -384,31 +415,33 @@ impl TwoTierIndex {
             left.cmp_by_score(right)
                 .then_with(|| left.index.cmp(&right.index))
         };
+        let mut unique_wal_hits = HashMap::with_capacity(wal_hits.len());
+        for hit in wal_hits {
+            match unique_wal_hits.entry(hit.doc_id.clone()) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(hit);
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if by_score_index(&hit, entry.get()) == std::cmp::Ordering::Less {
+                        *entry.get_mut() = hit;
+                    }
+                }
+            }
+        }
+        hits.extend(unique_wal_hits.into_values());
+
         const SELECT_NTH_MIN: usize = 256;
         if k < hits.len() && hits.len() >= SELECT_NTH_MIN {
             hits.select_nth_unstable_by(k, by_score_index);
             hits.truncate(k);
             hits.sort_unstable_by(by_score_index);
         } else {
-            hits.sort_by(by_score_index);
+            hits.sort_unstable_by(by_score_index);
             hits.truncate(k);
         }
-
-        let wal_doc_ids: HashSet<&str> = self
-            .fast_tier()
-            .wal_entries
-            .iter()
-            .map(|entry| entry.doc_id.as_str())
-            .collect();
         let mut seen_doc_ids = HashSet::with_capacity(hits.len());
-        hits.retain(|hit| {
-            let is_main = usize::try_from(hit.index).is_ok_and(|index| index < base_index);
-            if is_main && wal_doc_ids.contains(hit.doc_id.as_str()) {
-                return false;
-            }
-            seen_doc_ids.insert(hit.doc_id.clone())
-        });
-        Ok(hits)
+        hits.retain(|hit| seen_doc_ids.insert(hit.doc_id.clone()));
+        Ok((hits, visibility_can_displace))
     }
 
     /// Retrieve quality candidates from a v1 index bound to its producer.

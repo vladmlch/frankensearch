@@ -200,6 +200,62 @@ fn ann_two_tier_duplicate_main_ids_consume_physical_top_k_slots() {
 
 #[cfg(feature = "ann")]
 #[test]
+fn ann_shadowed_duplicate_main_rows_trigger_bounded_refill() {
+    use crate::wal::WalEntry;
+
+    let dir = temp_index_dir("ann-shadowed-duplicate-refill");
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let fast_path = dir.join(VECTOR_INDEX_FAST_FILENAME);
+    write_index_file(
+        &fast_path,
+        &[
+            ("shadowed", &[1.0, 0.0]),
+            ("shadowed", &[0.98, 0.199]),
+            ("survivor", &[0.8, 0.6]),
+        ],
+    )
+    .expect("write fast index");
+    let config = TwoTierConfig {
+        hnsw_threshold: 1,
+        hnsw_ef_search: 32,
+        ..TwoTierConfig::default()
+    };
+    let mut index = TwoTierIndex::open(&dir, config).expect("open ANN index");
+    index
+        .fast_tier_mut_for_test()
+        .expect("path-opened fast tier")
+        .wal_entries
+        .push(WalEntry {
+            doc_id: "shadowed".into(),
+            doc_id_hash: crate::fnv1a_hash(b"shadowed"),
+            embedding: vec![-1.0, 0.0],
+        });
+
+    let query = [1.0_f32, 0.0];
+    let expected = index
+        .fast_tier()
+        .search_top_k(&query, 1, None)
+        .expect("canonical shadowed duplicate search");
+    assert_eq!(expected[0].doc_id, "survivor");
+    let actual = index
+        .search_fast(&query, 1)
+        .expect("ANN shadowed duplicate search");
+    let expected_identity: Vec<_> = expected
+        .iter()
+        .map(|hit| (hit.doc_id.clone(), hit.index))
+        .collect();
+    let actual_identity: Vec<_> = actual
+        .iter()
+        .map(|hit| (hit.doc_id.clone(), hit.index))
+        .collect();
+    assert_eq!(
+        actual_identity, expected_identity,
+        "one bounded refill must recover rows displaced by repeated shadowed copies"
+    );
+}
+
+#[cfg(feature = "ann")]
+#[test]
 fn ann_is_skipped_below_threshold() {
     let dir = temp_index_dir("ann-disabled");
     fs::create_dir_all(&dir).expect("create temp dir");

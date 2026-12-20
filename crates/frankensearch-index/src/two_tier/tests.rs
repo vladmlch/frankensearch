@@ -163,20 +163,28 @@ fn ann_wal_shadowed_top_hit_stays_suppressed_through_post_build_tombstone() {
     fast_tier.wal_entries.push(wal_entry.clone());
 
     let normal_query = [1.0_f32, 0.0];
-    assert!(
-        index
-            .fast_tier()
-            .search_top_k(&normal_query, 1, None)
-            .expect("canonical normal search")
-            .is_empty(),
-        "the physical main winner is shadowed after top-k selection"
+    let exact_normal = index
+        .fast_tier()
+        .search_top_k(&normal_query, 1, None)
+        .expect("canonical normal search");
+    assert_eq!(
+        exact_normal[0].doc_id, "doc-b",
+        "the shadowed physical main winner must not consume the top-k slot"
     );
-    assert!(
-        index
-            .search_fast(&normal_query, 1)
-            .expect("normal ANN search")
-            .is_empty(),
-        "normal ANN must not backfill after suppressing a WAL-shadowed winner"
+    let ann_normal = index
+        .search_fast(&normal_query, 1)
+        .expect("normal ANN search");
+    let exact_identity: Vec<_> = exact_normal
+        .iter()
+        .map(|hit| (hit.doc_id.clone(), hit.index))
+        .collect();
+    let ann_identity: Vec<_> = ann_normal
+        .iter()
+        .map(|hit| (hit.doc_id.clone(), hit.index))
+        .collect();
+    assert_eq!(
+        ann_identity, exact_identity,
+        "ANN must refill after suppressing a WAL-shadowed winner"
     );
     assert_eq!(index.ann_fallback_count(), 0);
 
@@ -196,20 +204,33 @@ fn ann_wal_shadowed_top_hit_stays_suppressed_through_post_build_tombstone() {
         .wal_entries
         .push(wal_entry);
     let tombstone_query = [0.0_f32, 1.0];
-    assert!(
-        index
-            .fast_tier()
-            .search_top_k(&tombstone_query, 1, None)
-            .expect("canonical tombstone search")
-            .is_empty(),
-        "the exact main winner is still shadowed by the WAL"
+    let exact_tombstone = index
+        .fast_tier()
+        .search_top_k(&tombstone_query, 1, None)
+        .expect("canonical tombstone search");
+    assert_eq!(
+        exact_tombstone[0].doc_id, "doc-a",
+        "the live WAL replacement must remain visible after tombstone filtering"
     );
     assert!(
-        index
-            .search_fast(&tombstone_query, 1)
-            .expect("refreshed ANN search")
-            .is_empty(),
-        "the refreshed ANN path must preserve WAL suppression after tombstoning"
+        usize::try_from(exact_tombstone[0].index).expect("u32 fits usize")
+            >= index.fast_tier().record_count(),
+        "doc-a must resolve to its WAL replacement rather than the shadowed main row"
+    );
+    let ann_tombstone = index
+        .search_fast(&tombstone_query, 1)
+        .expect("refreshed ANN search");
+    let exact_tombstone_identity: Vec<_> = exact_tombstone
+        .iter()
+        .map(|hit| (hit.doc_id.clone(), hit.index))
+        .collect();
+    let ann_tombstone_identity: Vec<_> = ann_tombstone
+        .iter()
+        .map(|hit| (hit.doc_id.clone(), hit.index))
+        .collect();
+    assert_eq!(
+        ann_tombstone_identity, exact_tombstone_identity,
+        "the refreshed ANN path must preserve exact WAL and tombstone visibility"
     );
     assert_eq!(
         index.ann_fallback_count(),
