@@ -73,6 +73,63 @@ fn failed_wal_append_leaves_the_old_vector_alive() {
 }
 
 #[test]
+fn partial_wal_append_rolls_back_and_later_acknowledged_batch_survives_reopen() {
+    let path = temp_index_path("wal-partial-append-rollback");
+    let dim = 4;
+    let mut writer = VectorIndex::create(&path, "test", dim).expect("writer");
+    writer
+        .write_record("main-0", &[1.0, 0.0, 0.0, 0.0])
+        .expect("write main");
+    writer.finish().expect("finish main");
+
+    let mut index = VectorIndex::open(&path).expect("open writer");
+    index
+        .append("batch-1", &[0.0, 1.0, 0.0, 0.0])
+        .expect("first batch succeeds");
+    let wal_path = wal::wal_path_for(&path);
+    let committed_len = fs::metadata(&wal_path)
+        .expect("WAL metadata after first batch")
+        .len();
+
+    wal::fail_next_wal_append_write_after(11);
+    let failed = index.append("batch-2", &[0.0, 0.0, 1.0, 0.0]);
+    assert!(
+        failed.is_err(),
+        "the injected partial write must fail the second append"
+    );
+    assert_eq!(
+        fs::metadata(&wal_path)
+            .expect("WAL metadata after rollback")
+            .len(),
+        committed_len,
+        "the failed batch must be rolled back to the pre-append checkpoint"
+    );
+    assert_eq!(
+        index.wal_record_count(),
+        1,
+        "failed batch must not advance in-memory WAL state"
+    );
+
+    index
+        .append("batch-3", &[0.0, 0.0, 0.0, 1.0])
+        .expect("third batch succeeds after rollback");
+    assert_eq!(index.wal_record_count(), 2);
+    drop(index);
+
+    let reader = VectorIndex::open_read_only(&path).expect("reopen reader");
+    let wal_ids: Vec<&str> = reader
+        .wal_entries
+        .iter()
+        .map(|entry| entry.doc_id.as_str())
+        .collect();
+    assert_eq!(
+        wal_ids,
+        vec!["batch-1", "batch-3"],
+        "the acknowledged later batch must remain visible behind no corrupt bytes"
+    );
+}
+
+#[test]
 fn append_single_vector_is_searchable() {
     let path = temp_index_path("wal-append-single");
     let dim = 4;

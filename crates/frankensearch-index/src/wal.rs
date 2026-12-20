@@ -76,6 +76,16 @@ pub(crate) fn append_wal_batch(
     )
 }
 
+#[cfg(test)]
+pub(crate) fn fail_next_wal_append_write_after(bytes_before_error: usize) {
+    io::fail_next_append_write_after(bytes_before_error);
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_wal_append_sync() {
+    io::fail_next_append_sync();
+}
+
 pub(crate) fn remove_wal(path: &Path) -> SearchResult<()> {
     io::remove_wal(path)
 }

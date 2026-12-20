@@ -353,6 +353,72 @@ fn wal_dimension(dimension: usize) -> SearchResult<u32> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static NEXT_WRITE_PARTIAL_BYTES: std::cell::RefCell<Option<usize>> =
+        const { std::cell::RefCell::new(None) };
+    static NEXT_SYNC_FAILURE: std::cell::RefCell<bool> = const { std::cell::RefCell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn fail_next_append_write_after(bytes_before_error: usize) {
+    NEXT_WRITE_PARTIAL_BYTES.with(|slot| {
+        *slot.borrow_mut() = Some(bytes_before_error);
+    });
+}
+
+#[cfg(test)]
+pub(super) fn fail_next_append_sync() {
+    NEXT_SYNC_FAILURE.with(|slot| {
+        *slot.borrow_mut() = true;
+    });
+}
+
+fn write_batch_bytes(file: &mut fs::File, batch: &[u8]) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(bytes_before_error) = NEXT_WRITE_PARTIAL_BYTES.with(|slot| slot.borrow_mut().take())
+    {
+        let partial_len = bytes_before_error.min(batch.len());
+        if partial_len > 0 {
+            file.write_all(&batch[..partial_len])?;
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            "injected partial WAL batch write",
+        ));
+    }
+    file.write_all(batch)
+}
+
+fn sync_batch_file(file: &fs::File) -> std::io::Result<()> {
+    #[cfg(test)]
+    if NEXT_SYNC_FAILURE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), false)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            "injected WAL batch sync failure",
+        ));
+    }
+    file.sync_all()
+}
+
+fn rollback_failed_append(
+    file: &fs::File,
+    pre_append_len: u64,
+    wal_path: &Path,
+    append_error: std::io::Error,
+) -> SearchError {
+    if let Err(rollback_error) = file.set_len(pre_append_len).and_then(|()| file.sync_all()) {
+        return SearchError::InvalidConfig {
+            field: "wal.append_rollback".to_owned(),
+            value: wal_path.display().to_string(),
+            reason: format!(
+                "WAL append failed ({append_error}); rollback to byte {pre_append_len} failed ({rollback_error})"
+            ),
+        };
+    }
+    append_error.into()
+}
+
 /// Append a batch of entries to the WAL file.
 ///
 /// If the WAL file does not exist, a header is written first.
@@ -420,13 +486,25 @@ pub(super) fn append_wal_batch(
                 // way the dirent needs the same parent sync as a fresh create.
                 created_fresh = true;
             } else {
-                // Seek to end so the batch is appended after existing data.
-                writer.file.seek(std::io::SeekFrom::End(0))?;
+                let (_, _, valid_len) = read_wal(wal_path, dimension, quantization)?;
+                if valid_len < existing_len {
+                    warn!(
+                        path = %wal_path.display(),
+                        existing_len,
+                        valid_len,
+                        "truncating corrupt WAL trailer before append"
+                    );
+                    writer.file.set_len(valid_len)?;
+                    writer.file.sync_all()?;
+                }
+                writer.file.seek(std::io::SeekFrom::Start(valid_len))?;
             }
             writer
         }
         Err(error) => return Err(error.into()),
     };
+
+    let pre_append_len = writer.file.stream_position()?;
 
     // Build batch bytes.
     let mut batch = Vec::new();
@@ -445,10 +523,24 @@ pub(super) fn append_wal_batch(
     let crc = crc32_of(&batch);
     batch.extend_from_slice(&crc.to_le_bytes());
 
-    writer.file.write_all(&batch)?;
+    if let Err(error) = write_batch_bytes(&mut writer.file, &batch) {
+        return Err(rollback_failed_append(
+            &writer.file,
+            pre_append_len,
+            wal_path,
+            error,
+        ));
+    }
 
     if fsync {
-        writer.file.sync_all()?;
+        if let Err(error) = sync_batch_file(&writer.file) {
+            return Err(rollback_failed_append(
+                &writer.file,
+                pre_append_len,
+                wal_path,
+                error,
+            ));
+        }
         if created_fresh {
             // A durable first append also needs the CREATE dirent persisted:
             // file fsync alone does not guarantee the new sidecar survives a

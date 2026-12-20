@@ -105,6 +105,99 @@ fn roundtrip_multiple_batches() {
 }
 
 #[test]
+fn sync_failure_rolls_back_batch_bytes_to_pre_append_checkpoint() {
+    let path = temp_wal_path("sync-failure-rollback");
+    let dim = 4;
+
+    append_wal_batch(
+        &path,
+        &[make_entry("doc-good", 1.0, dim)],
+        dim,
+        Quantization::F16,
+        0,
+        true,
+    )
+    .expect("first batch");
+    let committed_len = std::fs::metadata(&path).expect("committed metadata").len();
+
+    crate::wal::fail_next_wal_append_sync();
+    let failed = append_wal_batch(
+        &path,
+        &[make_entry("doc-failed", 2.0, dim)],
+        dim,
+        Quantization::F16,
+        0,
+        true,
+    );
+    assert!(failed.is_err(), "injected sync failure must be returned");
+    assert_eq!(
+        std::fs::metadata(&path).expect("rollback metadata").len(),
+        committed_len,
+        "the fully written but unsynced batch must not remain in the file"
+    );
+
+    append_wal_batch(
+        &path,
+        &[make_entry("doc-later", 3.0, dim)],
+        dim,
+        Quantization::F16,
+        0,
+        true,
+    )
+    .expect("later batch succeeds");
+    let (loaded, _, _) = read_wal(&path, dim, Quantization::F16).expect("read rolled-forward WAL");
+    let ids: Vec<&str> = loaded.iter().map(|entry| entry.doc_id.as_str()).collect();
+    assert_eq!(ids, vec!["doc-good", "doc-later"]);
+}
+
+#[test]
+fn append_repairs_corrupt_tail_before_committing_a_later_batch() {
+    use std::io::Write as _;
+
+    let path = temp_wal_path("corrupt-tail-append");
+    let dim = 4;
+    append_wal_batch(
+        &path,
+        &[make_entry("doc-good", 1.0, dim)],
+        dim,
+        Quantization::F16,
+        0,
+        true,
+    )
+    .expect("first batch");
+
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("open WAL for corrupt tail");
+    file.write_all(&BATCH_MAGIC)
+        .expect("write corrupt batch magic");
+    file.write_all(&1_u32.to_le_bytes())
+        .expect("write corrupt batch count");
+    file.write_all(&[0xAA; 3])
+        .expect("write corrupt partial entry");
+    drop(file);
+
+    append_wal_batch(
+        &path,
+        &[make_entry("doc-later", 2.0, dim)],
+        dim,
+        Quantization::F16,
+        0,
+        true,
+    )
+    .expect("append repairs the corrupt tail before writing");
+
+    let (loaded, _, _) = read_wal(&path, dim, Quantization::F16).expect("read repaired WAL");
+    let ids: Vec<&str> = loaded.iter().map(|entry| entry.doc_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["doc-good", "doc-later"],
+        "the acknowledged later batch must not be stranded behind corrupt bytes"
+    );
+}
+
+#[test]
 fn truncated_batch_is_discarded() {
     let path = temp_wal_path("truncated");
     let dim = 4;
