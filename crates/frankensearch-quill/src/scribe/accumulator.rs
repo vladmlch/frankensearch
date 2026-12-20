@@ -1116,7 +1116,7 @@ impl<A: TokenAnalyzer> ColumnarAccumulator<A> {
             "arena_bytes_reserved_high_water",
             u64::try_from(arena_bytes_reserved).unwrap_or(u64::MAX),
         );
-        tracing::info!(
+        tracing::debug!(
             target: crate::tracing_conventions::TARGET,
             phase = "accumulate.complete",
             doc_count = self.document_ords.len(),

@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::schema::DEFAULT_SCHEMA;
 use crate::segment::SegmentReader;
 
 // ------------------------------------------------------------------
@@ -489,4 +490,80 @@ fn deterministic_replay_produces_byte_identical_segments_and_grant_logs() {
         SegmentReader::from_bytes(&first_bytes, MIXED_POSITION_SCHEMA).expect("segment reopens");
     assert_eq!(reader.header().docid_lo, 0);
     assert_eq!(reader.header().docid_hi, 48);
+}
+
+#[derive(Clone, Debug)]
+struct TestLogWriter {
+    buffer: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl std::io::Write for TestLogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.buffer
+            .lock()
+            .expect("test log buffer lock is not poisoned")
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn capture_accumulation_logs(max_level: tracing::Level) -> String {
+    static CAPTURE_LOGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    let _capture_guard = CAPTURE_LOGS_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Keep a second live dispatcher registered while this scoped subscriber is
+    // active so tracing-core's callsite registry never takes its `JustOne` fast
+    // path on a concurrent test thread (which has no thread-local subscriber)
+    // and overwrites the callsite's cached interest with `NEVER`.
+    let _multi_dispatch_guard = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(std::io::sink)
+            .finish(),
+    );
+    let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let writer_buffer = std::sync::Arc::clone(&buffer);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_max_level(max_level)
+        .with_writer(move || TestLogWriter {
+            buffer: std::sync::Arc::clone(&writer_buffer),
+        })
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        let mut accumulator = ColumnarAccumulator::new(DEFAULT_SCHEMA).expect("valid schema");
+        accumulator
+            .add_document(0, &[IndexedFieldValue::new(0, "quiet info ingest")])
+            .expect("document accumulates");
+    });
+    String::from_utf8(
+        buffer
+            .lock()
+            .expect("test log buffer lock is not poisoned")
+            .clone(),
+    )
+    .expect("captured tracing output is UTF-8")
+}
+
+#[test]
+fn scalar_document_accumulation_logs_at_debug_not_info() {
+    let debug_logs = capture_accumulation_logs(tracing::Level::DEBUG);
+    assert!(
+        debug_logs.contains("scalar document accumulated"),
+        "debug logs must retain per-document accumulation event: {debug_logs}"
+    );
+
+    let info_logs = capture_accumulation_logs(tracing::Level::INFO);
+    assert!(
+        !info_logs.contains("scalar document accumulated"),
+        "info logs must not emit per-document accumulation spam: {info_logs}"
+    );
 }
