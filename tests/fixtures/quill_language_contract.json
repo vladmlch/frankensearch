@@ -3616,7 +3616,43 @@
       "parser": "cass",
       "input": "AND auth",
       "expected_ast": {
-        "ref": "query-cass-phrase-single-token-collapses"
+        "type": "Boolean",
+        "operator": "OR",
+        "children": [
+          {
+            "occur": "Should",
+            "query": {
+              "type": "Term",
+              "text": "auth",
+              "fields": [
+                {
+                  "name": "title",
+                  "boost": 1.0
+                },
+                {
+                  "name": "content",
+                  "boost": 1.0
+                },
+                {
+                  "name": "title_prefix",
+                  "boost": 1.0
+                },
+                {
+                  "name": "content_prefix",
+                  "boost": 1.0
+                }
+              ]
+            }
+          },
+          {
+            "occur": "Should",
+            "query": {
+              "type": "Glob",
+              "pattern": "auth*",
+              "fields": ["content"]
+            }
+          }
+        ]
       },
       "expected_diagnostic": "AND without an adjacent operand was recovered"
     },
@@ -3626,7 +3662,7 @@
       "parser": "cass",
       "input": "auth OR",
       "expected_ast": {
-        "ref": "query-cass-phrase-single-token-collapses"
+        "ref": "query-cass-recovery-leading-and"
       },
       "expected_diagnostic": "dangling binary operator has no operand"
     },
@@ -3646,7 +3682,7 @@
       "parser": "cass",
       "input": "auth NOT",
       "expected_ast": {
-        "ref": "query-cass-phrase-single-token-collapses"
+        "ref": "query-cass-recovery-leading-and"
       },
       "expected_diagnostic": "dangling NOT has no operand"
     },
