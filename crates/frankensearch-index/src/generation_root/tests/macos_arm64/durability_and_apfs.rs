@@ -7,6 +7,8 @@ use super::super::super::{
 use super::*;
 use std::fs::{self, DirBuilder, File};
 use std::io::Read;
+#[cfg(target_os = "macos")]
+use std::os::macos::fs::MetadataExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
