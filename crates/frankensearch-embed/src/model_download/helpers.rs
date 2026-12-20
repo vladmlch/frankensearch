@@ -537,7 +537,10 @@ pub(super) fn huggingface_url(repo: &str, revision: &str, file_name: &str) -> St
 }
 
 pub(super) fn create_unique_staging_dir(dest_dir: &Path) -> SearchResult<PathBuf> {
-    // Prefer creating staging dir as a sibling to avoid dirtying the target dir.
+    // Create staging as a sibling of the model's final destination directory
+    // (inside `model_root` when `dest_dir` is `<model_root>/<model_name>`).
+    // This keeps `dest_dir` absent until atomic promotion, preserves mount and
+    // permissions, and matches `diagnose_model_acquisition`.
     let (base_dir, prefix) = dest_dir.parent().map_or((dest_dir, "download"), |parent| {
         (
             parent,
@@ -565,6 +568,35 @@ pub(super) fn create_unique_staging_dir(dest_dir: &Path) -> SearchResult<PathBuf
         path: PathBuf::from("<redacted-model-cache>"),
         source: "failed to allocate unique staging directory".into(),
     })
+}
+
+pub(super) struct StagingDirGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingDirGuard {
+    pub(super) const fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    pub(super) const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Err(error) = std::fs::remove_dir_all(&self.path)
+            && error.kind() != ErrorKind::NotFound
+        {
+            tracing::warn!(
+                error_kind = ?error.kind(),
+                "failed to clean up incomplete model download staging directory"
+            );
+        }
+    }
 }
 
 pub(super) fn response_content_length(headers: &[(String, String)]) -> Option<u64> {

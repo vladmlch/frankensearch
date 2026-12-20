@@ -32,6 +32,65 @@ const LOCK_CHILD_DESTINATION_ENV: &str = "FRANKENSEARCH_TEST_ACQUISITION_LOCK_CH
 const LOCK_CHILD_READY_ENV: &str = "FRANKENSEARCH_TEST_ACQUISITION_LOCK_CHILD_READY";
 const LOCK_CHILD_RELEASE_ENV: &str = "FRANKENSEARCH_TEST_ACQUISITION_LOCK_CHILD_RELEASE";
 
+#[test]
+fn download_staging_stays_inside_model_root_and_cleans_partial_files() {
+    use super::helpers::{StagingDirGuard, create_unique_staging_dir};
+
+    let directory = tempfile::tempdir().expect("model cache parent");
+    let model_root = directory.path().join("models");
+    let destination_dir = model_root.join("minilm");
+    let staging = create_unique_staging_dir(&destination_dir).expect("create staging");
+    assert_eq!(staging.parent(), Some(model_root.as_path()));
+    assert!(!destination_dir.exists());
+    assert!(
+        staging
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(".minilm-download-"))
+    );
+    let other = create_unique_staging_dir(&destination_dir).expect("create independent staging");
+    assert_ne!(staging, other);
+    assert_eq!(other.parent(), Some(model_root.as_path()));
+    {
+        let _guard = StagingDirGuard::new(staging.clone());
+        std::fs::create_dir(staging.join("onnx")).expect("nested artifacts");
+        std::fs::write(staging.join("onnx/model.part"), b"partial").expect("partial artifact");
+    }
+    assert!(!staging.exists());
+    assert!(other.exists());
+    assert!(model_root.exists());
+    assert!(!destination_dir.exists());
+}
+
+#[test]
+fn dropped_download_future_cleans_staging_but_verified_stage_is_retained() {
+    use super::helpers::{StagingDirGuard, create_unique_staging_dir};
+
+    let root = tempfile::tempdir().expect("model root");
+    let destination_dir = root.path().join("minilm");
+    let staging = create_unique_staging_dir(&destination_dir).expect("create staging");
+    assert_eq!(staging.parent(), Some(root.path()));
+    assert!(!destination_dir.exists());
+    let path = staging.clone();
+    let mut download = Box::pin(async move {
+        let _guard = StagingDirGuard::new(path);
+        std::future::pending::<()>().await;
+    });
+    let mut task_cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(std::future::Future::poll(download.as_mut(), &mut task_cx).is_pending());
+    drop(download);
+    assert!(!staging.exists());
+    assert!(!destination_dir.exists());
+
+    let verified = create_unique_staging_dir(&destination_dir).expect("verified stage");
+    assert_eq!(verified.parent(), Some(root.path()));
+    let mut guard = StagingDirGuard::new(verified.clone());
+    guard.disarm();
+    drop(guard);
+    assert!(verified.exists());
+    assert!(!destination_dir.exists());
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct TestHttpResponse {
     pub(super) status: u16,

@@ -18,7 +18,7 @@ use crate::model_manifest::{
 };
 
 use super::helpers::{
-    AcquisitionLock, TempFileGuard, acquisition_phase_progress, acquisition_receipt,
+    AcquisitionLock, StagingDirGuard, TempFileGuard, acquisition_phase_progress, acquisition_receipt,
     acquisition_transport_progress, bounded_download_failure_reason, bounded_http_body_error,
     check_acquisition_cancel, client_error_to_search, copy_local_artifact,
     create_unique_staging_dir, diagnostic_source_host, frozen_source_hosts,
@@ -327,11 +327,13 @@ impl ModelDownloader {
 
     /// Download all files for a model manifest into a staging directory.
     ///
-    /// A unique staging directory is created under `{dest_dir}` for each call
-    /// (for example, `.download-<pid>-<counter>`), and files are placed there
-    /// during download. After all files are verified, the
-    /// caller should use [`ModelManifest::promote_verified_installation`] to
-    /// atomically install the model.
+    /// A unique staging directory is created as a sibling of `{dest_dir}`
+    /// inside its parent directory (for example, `.<name>-download-<pid>-<counter>`),
+    /// leaving `{dest_dir}` absent until promotion. Incomplete staging
+    /// directories are removed automatically on error or cancellation. After all
+    /// files are verified, the caller should use
+    /// [`ModelManifest::promote_verified_installation`] to atomically install
+    /// the model.
     ///
     /// # Errors
     ///
@@ -400,6 +402,7 @@ impl ModelDownloader {
                 return Err(err);
             }
         };
+        let mut staging_guard = StagingDirGuard::new(staging_dir.clone());
 
         let files_total = manifest.files.len();
         let mut cumulative_bytes: u64 = 0;
@@ -475,6 +478,7 @@ impl ModelDownloader {
         match manifest.verify_dir(&staging_dir) {
             Ok(()) => {
                 lifecycle.mark_staged_verified()?;
+                staging_guard.disarm();
                 info!(model = %manifest.id, "model download stage complete and verified");
                 Ok(staging_dir)
             }

@@ -197,10 +197,6 @@ async fn download_and_install_manifest(
     let start = Instant::now();
     let downloader = ModelDownloader::with_defaults();
     let mut lifecycle = ModelLifecycle::new(manifest.clone(), policy.consent);
-    let staging_root = destination_dir
-        .parent()
-        .map_or_else(|| destination_dir.to_path_buf(), Path::to_path_buf);
-    std::fs::create_dir_all(&staging_root)?;
 
     let reporter = Arc::new(DownloadProgressReporter::new(
         manifest.id.clone(),
@@ -218,7 +214,7 @@ async fn download_and_install_manifest(
         .download_model(
             cx,
             manifest,
-            &staging_root,
+            destination_dir,
             &mut lifecycle,
             move |progress| {
                 reporter_for_cb.report(progress);
