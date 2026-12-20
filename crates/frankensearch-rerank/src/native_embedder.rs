@@ -4,7 +4,7 @@
 //!
 //! It reuses the reranker's validated, SIMD/int8-optimized BERT encoder verbatim
 //! (the registered 6- or 12-layer topology, with the same kernels via
-//! [`crate::native::Model::embed_forward`]); it differs only at the head —
+//! `crate::native::Model::embed_forward`); it differs only at the head —
 //! **mean-pool over every token + L2-normalize** instead of the `[CLS]` pooler +
 //! classifier — and in tokenization (one text, token-type ids all 0). Because there
 //! is no ONNX Runtime, there is no AVX-static-init hazard: the int8 GEMM dispatches

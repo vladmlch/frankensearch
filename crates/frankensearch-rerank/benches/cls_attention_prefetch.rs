@@ -109,6 +109,8 @@ fn prefetch(qkv: &[f32], idx: usize) {
             _mm_prefetch(qkv.as_ptr().add(idx).cast::<i8>(), _MM_HINT_T0);
         }
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (qkv, idx);
 }
 
 fn weighted_value_sum_hd(qkv: &[f32], probs: &[f32], head: usize, out: &mut [f32], pf: bool) {
