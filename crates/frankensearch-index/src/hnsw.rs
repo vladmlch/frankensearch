@@ -35,6 +35,7 @@ mod types;
 mod tests;
 
 pub(crate) use persistence::{hnsw_save_lock_artifact_path, materialize_hnsw_save_lock_artifact};
+#[cfg(test)]
 pub(crate) use types::HNSW_META_FORMAT_CURRENT;
 pub use types::{
     AnnFallbackReason, AnnSearchStats, HNSW_DEFAULT_EF_CONSTRUCTION, HNSW_DEFAULT_EF_SEARCH,
