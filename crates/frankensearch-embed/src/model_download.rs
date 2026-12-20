@@ -14,6 +14,8 @@ mod tests;
 #[cfg(test)]
 mod transport_tests;
 
+#[cfg(any(feature = "model2vec", feature = "fastembed"))]
+pub(crate) use helpers::{StagingDirGuard, check_acquisition_cancel};
 pub use downloader::ModelDownloader;
 pub use types::{
     DEFAULT_MAX_MODEL_ARTIFACT_BYTES, DownloadConfig, DownloadProgress,

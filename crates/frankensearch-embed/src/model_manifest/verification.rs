@@ -653,20 +653,29 @@ pub(super) fn promote_atomically(
     staged_dir: &Path,
     destination_dir: &Path,
 ) -> SearchResult<Option<PathBuf>> {
-    let destination_parent =
-        destination_dir
-            .parent()
-            .ok_or_else(|| SearchError::InvalidConfig {
-                field: "destination_dir".to_owned(),
-                value: "redacted".to_owned(),
-                reason: "destination must have a parent directory".to_owned(),
-            })?;
+    let raw_parent = destination_dir
+        .parent()
+        .ok_or_else(|| SearchError::InvalidConfig {
+            field: "destination_dir".to_owned(),
+            value: "redacted".to_owned(),
+            reason: "destination must have a parent directory".to_owned(),
+        })?;
+    let destination_parent = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
+    let stage_name = destination_dir
+        .file_name()
+        .filter(|part| !part.is_empty())
+        .ok_or_else(|| SearchError::InvalidConfig {
+            field: "destination_dir".to_owned(),
+            value: "redacted".to_owned(),
+            reason: "destination must end in a directory name".to_owned(),
+        })?
+        .to_string_lossy()
+        .into_owned();
     fs::create_dir_all(destination_parent).map_err(SearchError::from)?;
-
-    let stage_name = destination_dir.file_name().map_or_else(
-        || "model".to_owned(),
-        |part| part.to_string_lossy().into_owned(),
-    );
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
@@ -678,7 +687,14 @@ pub(super) fn promote_atomically(
     #[cfg(unix)]
     sync_directory(destination_parent)?;
 
-    let backup_path = if destination_dir.exists() {
+    // Use `symlink_metadata` so a dangling symlink at `destination_dir` is
+    // still backed up and moved aside before the publish rename.
+    let destination_exists = match destination_dir.symlink_metadata() {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(SearchError::from(err)),
+    };
+    let backup_path = if destination_exists {
         let backup = destination_parent.join(format!("{stage_name}.backup.{timestamp}.{pid}"));
         fs::rename(destination_dir, &backup).map_err(SearchError::from)?;
         let backup_sync = publication_boundary(PublicationBoundary::BackupParentSync);

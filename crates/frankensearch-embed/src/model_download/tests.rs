@@ -31,6 +31,7 @@ use super::{
 const LOCK_CHILD_DESTINATION_ENV: &str = "FRANKENSEARCH_TEST_ACQUISITION_LOCK_CHILD_DESTINATION";
 const LOCK_CHILD_READY_ENV: &str = "FRANKENSEARCH_TEST_ACQUISITION_LOCK_CHILD_READY";
 const LOCK_CHILD_RELEASE_ENV: &str = "FRANKENSEARCH_TEST_ACQUISITION_LOCK_CHILD_RELEASE";
+const RELATIVE_STAGING_CHILD_ENV: &str = "FRANKENSEARCH_TEST_RELATIVE_STAGING_CHILD";
 
 #[test]
 fn download_staging_stays_inside_model_root_and_cleans_partial_files() {
@@ -1039,4 +1040,90 @@ fn tls_and_cancellation_errors_are_typed_bounded_and_redacted() {
         "https://models.example.invalid/model",
     );
     assert!(matches!(cancelled, SearchError::Cancelled { .. }));
+}
+
+#[test]
+fn create_unique_staging_dir_rejects_parentless_or_unnamed_destinations() {
+    use super::helpers::create_unique_staging_dir;
+
+    for invalid in ["/", "///", "", ".", "..", "models/.."] {
+        let err = create_unique_staging_dir(Path::new(invalid))
+            .expect_err(&format!("expected InvalidConfig for {invalid:?}"));
+        assert!(
+            matches!(err, SearchError::InvalidConfig { .. }),
+            "expected InvalidConfig for {invalid:?}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn relative_single_component_staging_child_helper() {
+    use super::helpers::create_unique_staging_dir;
+    use crate::model_manifest::{ModelFile, ModelManifest};
+
+    if std::env::var_os(RELATIVE_STAGING_CHILD_ENV).is_none() {
+        return;
+    }
+
+    let destination = Path::new("minilm");
+    let _lock = AcquisitionLock::acquire(destination).expect("acquire lock for relative dest");
+    let staging = create_unique_staging_dir(destination).expect("create staging for relative dest");
+    assert_eq!(staging.parent(), Some(Path::new(".")));
+    assert!(staging.is_dir());
+    assert!(
+        staging
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(".minilm-download-"))
+    );
+    assert!(!destination.exists());
+
+    let data = b"relative-model-bytes";
+    std::fs::write(staging.join("model.bin"), data).expect("write model");
+    let manifest = ModelManifest {
+        id: "relative-test".to_owned(),
+        version: "test-v1".to_owned(),
+        display_name: None,
+        description: None,
+        repo: "owner/repo".to_owned(),
+        revision: "a".repeat(40),
+        files: vec![ModelFile {
+            name: "model.bin".to_owned(),
+            sha256: sha256_hex(data),
+            size: u64::try_from(data.len()).unwrap(),
+            url: None,
+        }],
+        license: "MIT".to_owned(),
+        dimension: None,
+        tier: None,
+        download_size_bytes: u64::try_from(data.len()).unwrap(),
+    };
+
+    let backup = manifest
+        .promote_verified_installation(&staging, destination)
+        .expect("promote relative destination");
+    assert!(backup.is_none());
+    assert!(!staging.exists());
+    assert_eq!(std::fs::read(destination.join("model.bin")).unwrap(), data);
+}
+
+#[test]
+fn single_component_relative_destination_stages_and_promotes_in_cwd() {
+    let temp = tempfile::tempdir().expect("temp cwd");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("model_download::tests::relative_single_component_staging_child_helper")
+        .arg("--nocapture")
+        .current_dir(temp.path())
+        .env(RELATIVE_STAGING_CHILD_ENV, "1")
+        .output()
+        .expect("spawn relative staging helper");
+    assert!(
+        output.status.success(),
+        "child failed: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(temp.path().join("minilm/model.bin").is_file());
+    assert!(temp.path().join(".minilm.acquisition.lock").is_file());
 }

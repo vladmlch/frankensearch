@@ -928,6 +928,92 @@ fn promote_verified_creates_backup_of_existing() {
     assert!(dest.join("model.bin").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn promote_verified_replaces_dangling_symlink_destination() {
+    let temp = tempfile::tempdir().unwrap();
+    let staged = temp.path().join("staged");
+    let dest = temp.path().join("final");
+    let missing = temp.path().join("does-not-exist");
+    fs::create_dir_all(&staged).unwrap();
+    std::os::unix::fs::symlink(&missing, &dest).unwrap();
+    assert!(!dest.exists());
+    assert!(dest.symlink_metadata().unwrap().file_type().is_symlink());
+
+    let data = b"new model over dangling symlink";
+    write_temp_file(&staged.join("model.bin"), data);
+    let hash = to_hex_lowercase(&Sha256::digest(data));
+    let size = u64::try_from(data.len()).unwrap();
+
+    let manifest = ModelManifest {
+        id: "test-dangling".to_owned(),
+        version: "test-v1".to_owned(),
+        display_name: None,
+        description: None,
+        repo: "owner/repo".to_owned(),
+        revision: "a".repeat(40),
+        files: vec![ModelFile {
+            name: "model.bin".to_owned(),
+            sha256: hash,
+            size,
+            url: None,
+        }],
+        license: "MIT".to_owned(),
+        dimension: None,
+        tier: None,
+        download_size_bytes: size,
+    };
+
+    let backup = manifest
+        .promote_verified_installation(&staged, &dest)
+        .unwrap()
+        .expect("dangling symlink should be backed up");
+    assert!(backup.symlink_metadata().unwrap().file_type().is_symlink());
+    assert!(!staged.exists());
+    assert!(dest.is_dir());
+    assert_eq!(fs::read(dest.join("model.bin")).unwrap(), data);
+}
+
+#[test]
+fn promote_verified_rejects_parentless_or_unnamed_destination() {
+    let temp = tempfile::tempdir().unwrap();
+    let staged = temp.path().join("staged");
+    fs::create_dir_all(&staged).unwrap();
+    let data = b"valid model";
+    write_temp_file(&staged.join("model.bin"), data);
+    let hash = to_hex_lowercase(&Sha256::digest(data));
+    let size = u64::try_from(data.len()).unwrap();
+
+    let manifest = ModelManifest {
+        id: "test-invalid-dest".to_owned(),
+        version: "test-v1".to_owned(),
+        display_name: None,
+        description: None,
+        repo: "owner/repo".to_owned(),
+        revision: "a".repeat(40),
+        files: vec![ModelFile {
+            name: "model.bin".to_owned(),
+            sha256: hash,
+            size,
+            url: None,
+        }],
+        license: "MIT".to_owned(),
+        dimension: None,
+        tier: None,
+        download_size_bytes: size,
+    };
+
+    for invalid in ["/", "", ".", "..", "models/.."] {
+        let err = manifest
+            .promote_verified_installation(&staged, Path::new(invalid))
+            .expect_err(&format!("expected InvalidConfig for {invalid:?}"));
+        assert!(
+            matches!(err, SearchError::InvalidConfig { .. }),
+            "expected InvalidConfig for {invalid:?}, got {err:?}"
+        );
+    }
+}
+
 fn publication_failure_fixture() -> (tempfile::TempDir, ModelManifest, PathBuf, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
     let staged = temp.path().join("staged");

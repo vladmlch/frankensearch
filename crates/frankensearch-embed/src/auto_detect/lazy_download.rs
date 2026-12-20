@@ -19,7 +19,9 @@ use crate::fastembed_embedder::{
     DEFAULT_DIMENSION as MINILM_DIMENSION, DEFAULT_MODEL_NAME as MINILM_MODEL_NAME,
     FastEmbedEmbedder,
 };
-use crate::model_download::{DownloadProgress, ModelDownloader};
+use crate::model_download::{
+    DownloadProgress, ModelDownloader, StagingDirGuard, check_acquisition_cancel,
+};
 use crate::model_manifest::{
     ConsentSource, DownloadConsent, ModelArtifactManifestV1, ModelLifecycle, ModelManifest,
     resolve_download_consent,
@@ -210,7 +212,7 @@ async fn download_and_install_manifest(
         "starting automatic model download"
     );
 
-    let staged = match downloader
+    let staging_guard = match downloader
         .download_model(
             cx,
             manifest,
@@ -222,7 +224,7 @@ async fn download_and_install_manifest(
         )
         .await
     {
-        Ok(staged) => staged,
+        Ok(staged) => StagingDirGuard::new(staged),
         Err(error) => {
             reporter.finish_failed(start.elapsed(), &error);
             warn!(
@@ -235,8 +237,38 @@ async fn download_and_install_manifest(
         }
     };
 
-    match manifest.promote_verified_installation(&staged, destination_dir) {
+    promote_staged_with_guard(
+        cx,
+        manifest,
+        staging_guard,
+        destination_dir,
+        &reporter,
+        start,
+    )
+}
+
+fn promote_staged_with_guard(
+    cx: &Cx,
+    manifest: &ModelManifest,
+    mut staging_guard: StagingDirGuard,
+    destination_dir: &Path,
+    reporter: &DownloadProgressReporter,
+    start: Instant,
+) -> SearchResult<()> {
+    if let Err(error) = check_acquisition_cancel(cx, "atomic-publication") {
+        reporter.finish_failed(start.elapsed(), &error);
+        warn!(
+            model = %manifest.id,
+            duration_ms = start.elapsed().as_millis(),
+            reason = "cancelled_before_promotion",
+            "automatic model promotion cancelled"
+        );
+        return Err(error);
+    }
+
+    match manifest.promote_verified_installation(staging_guard.path(), destination_dir) {
         Ok(backup) => {
+            staging_guard.disarm();
             reporter.finish_ok(start.elapsed(), manifest.total_size_bytes());
             info!(
                 model = %manifest.id,
@@ -693,5 +725,119 @@ pub(super) fn format_bytes(bytes: u64) -> String {
         format!("{whole}.{frac} KB")
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model_manifest::ModelFile;
+    use sha2::{Digest, Sha256};
+
+    fn test_manifest(data: &[u8]) -> ModelManifest {
+        let digest = Sha256::digest(data);
+        let mut sha256 = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut sha256, "{byte:02x}");
+        }
+        ModelManifest {
+            id: "lazy-cleanup-test".to_owned(),
+            version: "test-v1".to_owned(),
+            display_name: None,
+            description: None,
+            repo: "owner/repo".to_owned(),
+            revision: "a".repeat(40),
+            files: vec![ModelFile {
+                name: "model.bin".to_owned(),
+                sha256,
+                size: u64::try_from(data.len()).unwrap(),
+                url: None,
+            }],
+            license: "MIT".to_owned(),
+            dimension: None,
+            tier: None,
+            download_size_bytes: u64::try_from(data.len()).unwrap(),
+        }
+    }
+
+    #[test]
+    fn promote_staged_with_guard_cleans_up_on_cancellation() {
+        let temp = tempfile::tempdir().unwrap();
+        let staged = temp.path().join(".minilm-download-cancel");
+        let dest = temp.path().join("minilm");
+        std::fs::create_dir_all(&staged).unwrap();
+        let data = b"verified-bytes";
+        std::fs::write(staged.join("model.bin"), data).unwrap();
+        let manifest = test_manifest(data);
+        let reporter = DownloadProgressReporter::new(manifest.id.clone(), false);
+        let cx = Cx::for_testing();
+        cx.set_cancel_requested(true);
+
+        let err = promote_staged_with_guard(
+            &cx,
+            &manifest,
+            StagingDirGuard::new(staged.clone()),
+            &dest,
+            &reporter,
+            Instant::now(),
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, SearchError::Cancelled { .. }));
+        assert!(!staged.exists());
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn promote_staged_with_guard_cleans_up_on_pre_rename_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let staged = temp.path().join(".minilm-download-bad");
+        let dest = temp.path().join("minilm");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("model.bin"), b"corrupt").unwrap();
+        let manifest = test_manifest(b"expected");
+        let reporter = DownloadProgressReporter::new(manifest.id.clone(), false);
+        let cx = Cx::for_testing();
+
+        let err = promote_staged_with_guard(
+            &cx,
+            &manifest,
+            StagingDirGuard::new(staged.clone()),
+            &dest,
+            &reporter,
+            Instant::now(),
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, SearchError::HashMismatch { .. }));
+        assert!(!staged.exists());
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn promote_staged_with_guard_promotes_valid_stage() {
+        let temp = tempfile::tempdir().unwrap();
+        let staged = temp.path().join(".minilm-download-ok");
+        let dest = temp.path().join("minilm");
+        std::fs::create_dir_all(&staged).unwrap();
+        let data = b"verified-bytes";
+        std::fs::write(staged.join("model.bin"), data).unwrap();
+        let manifest = test_manifest(data);
+        let reporter = DownloadProgressReporter::new(manifest.id.clone(), false);
+        let cx = Cx::for_testing();
+
+        promote_staged_with_guard(
+            &cx,
+            &manifest,
+            StagingDirGuard::new(staged.clone()),
+            &dest,
+            &reporter,
+            Instant::now(),
+        )
+        .unwrap();
+
+        assert!(!staged.exists());
+        assert_eq!(std::fs::read(dest.join("model.bin")).unwrap(), data);
     }
 }

@@ -34,13 +34,18 @@ pub(super) struct AcquisitionLock {
 
 impl AcquisitionLock {
     pub(super) fn acquire(destination_dir: &Path) -> SearchResult<Self> {
-        let parent = destination_dir
+        let raw_parent = destination_dir
             .parent()
             .ok_or_else(|| SearchError::InvalidConfig {
                 field: "model_acquisition.destination".to_owned(),
                 value: "redacted".to_owned(),
                 reason: "destination must have a parent directory".to_owned(),
             })?;
+        let parent = if raw_parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            raw_parent
+        };
         std::fs::create_dir_all(parent).map_err(SearchError::from)?;
         let destination_name = destination_dir
             .file_name()
@@ -149,7 +154,7 @@ pub(super) fn total_frozen_bytes(frozen: &FrozenModelArtifactManifestV1) -> Sear
         })
 }
 
-pub(super) fn check_acquisition_cancel(cx: &Cx, phase: &str) -> SearchResult<()> {
+pub fn check_acquisition_cancel(cx: &Cx, phase: &str) -> SearchResult<()> {
     if cx.is_cancel_requested() {
         return Err(SearchError::Cancelled {
             phase: phase.to_owned(),
@@ -541,15 +546,28 @@ pub(super) fn create_unique_staging_dir(dest_dir: &Path) -> SearchResult<PathBuf
     // (inside `model_root` when `dest_dir` is `<model_root>/<model_name>`).
     // This keeps `dest_dir` absent until atomic promotion, preserves mount and
     // permissions, and matches `diagnose_model_acquisition`.
-    let (base_dir, prefix) = dest_dir.parent().map_or((dest_dir, "download"), |parent| {
-        (
-            parent,
-            dest_dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("model"),
-        )
-    });
+    let raw_parent = dest_dir
+        .parent()
+        .ok_or_else(|| SearchError::InvalidConfig {
+            field: "model_acquisition.destination".to_owned(),
+            value: "redacted".to_owned(),
+            reason: "destination must have a parent directory".to_owned(),
+        })?;
+    let base_dir = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
+    let prefix = dest_dir
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| SearchError::InvalidConfig {
+            field: "model_acquisition.destination".to_owned(),
+            value: "redacted".to_owned(),
+            reason: "destination must end in a directory name".to_owned(),
+        })?
+        .to_str()
+        .unwrap_or("model");
 
     std::fs::create_dir_all(base_dir).map_err(SearchError::from)?;
 
@@ -570,17 +588,22 @@ pub(super) fn create_unique_staging_dir(dest_dir: &Path) -> SearchResult<PathBuf
     })
 }
 
-pub(super) struct StagingDirGuard {
+pub struct StagingDirGuard {
     path: PathBuf,
     armed: bool,
 }
 
 impl StagingDirGuard {
-    pub(super) const fn new(path: PathBuf) -> Self {
+    pub const fn new(path: PathBuf) -> Self {
         Self { path, armed: true }
     }
 
-    pub(super) const fn disarm(&mut self) {
+    #[cfg(any(feature = "model2vec", feature = "fastembed"))]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub const fn disarm(&mut self) {
         self.armed = false;
     }
 }
