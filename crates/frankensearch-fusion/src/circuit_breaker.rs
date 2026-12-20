@@ -22,9 +22,11 @@
 //!
 //! # Performance
 //!
-//! The circuit breaker adds <1 microsecond per query (one atomic load + comparison).
-//! When open, it saves ~128ms per query by skipping quality-tier embedding.
+//! The circuit breaker adds a short synchronous state-machine critical section
+//! per query (never held across quality work). When open, it saves ~128ms per
+//! query by skipping quality-tier embedding.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -100,7 +102,7 @@ enum CircuitState {
 }
 
 impl CircuitState {
-    const fn from_u32(v: u32) -> Self {
+    const fn from_u64(v: u64) -> Self {
         match v {
             1 => Self::Open,
             2 => Self::HalfOpen,
@@ -153,13 +155,92 @@ pub enum QualityOutcome {
     Error,
 }
 
+// ─── Quality admission ─────────────────────────────────────────────────────
+
+/// Owned admission to run quality-tier work for one query.
+///
+/// In the normal `Closed` state this is only a token threaded back into
+/// [`QualityAdmission::record_outcome`]. In `HalfOpen` it owns the single
+/// epoch-bound probe slot: dropping it without recording an outcome releases
+/// the slot, while completing it validates the epoch before touching breaker
+/// state so a stale probe cannot acknowledge or reopen a newer epoch.
+pub struct QualityAdmission<'a> {
+    breaker: &'a CircuitBreaker,
+    probe: Option<QualityProbePermit<'a>>,
+}
+
+impl QualityAdmission<'_> {
+    /// Whether this admission owns a `HalfOpen` probe slot.
+    #[must_use]
+    pub fn is_probe(&self) -> bool {
+        self.probe.is_some()
+    }
+
+    /// Record the terminal outcome for this admission, consuming the token.
+    #[must_use]
+    pub fn record_outcome(self, outcome: &QualityOutcome) -> Vec<EvidenceRecord> {
+        match self.probe {
+            Some(permit) => permit.record_outcome(outcome),
+            None => self.breaker.record_outcome(outcome),
+        }
+    }
+}
+
+impl std::fmt::Debug for QualityAdmission<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QualityAdmission")
+            .field("is_probe", &self.is_probe())
+            .finish_non_exhaustive()
+    }
+}
+
+/// RAII owner of the single probe slot for one `HalfOpen` epoch.
+///
+/// The permit is not `Clone` or `Copy`. If quality work is cancelled or its
+/// future is dropped before an outcome is recorded, [`Drop`] releases the
+/// slot without manufacturing either a success or a failure.
+pub struct QualityProbePermit<'a> {
+    breaker: &'a CircuitBreaker,
+    epoch: u64,
+}
+
+impl QualityProbePermit<'_> {
+    /// Epoch this permit belongs to. Exposed for diagnostics and regression
+    /// tests; callers must not use it as a correctness token of their own.
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Record the outcome of the owned probe, consuming the permit.
+    #[must_use]
+    pub fn record_outcome(self, outcome: &QualityOutcome) -> Vec<EvidenceRecord> {
+        self.breaker.record_probe_outcome(self.epoch, outcome)
+    }
+}
+
+impl Drop for QualityProbePermit<'_> {
+    fn drop(&mut self) {
+        self.breaker.release_probe(self.epoch);
+    }
+}
+
+impl std::fmt::Debug for QualityProbePermit<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QualityProbePermit")
+            .field("epoch", &self.epoch)
+            .finish_non_exhaustive()
+    }
+}
+
 // ─── Circuit Breaker ────────────────────────────────────────────────────────
 
 /// Quality-tier circuit breaker with atomic state transitions.
 ///
-/// Thread-safe: all state transitions use atomic operations. Multiple search
-/// threads can call `should_skip_quality()` and `record_outcome()` concurrently
-/// without locks.
+/// Thread-safe: state reads are atomic, while the short mutation critical
+/// sections are serialized so probe ownership and success accounting cannot
+/// diverge. Multiple search threads can acquire quality admissions and record
+/// outcomes concurrently.
 ///
 /// # Evidence Records
 ///
@@ -168,8 +249,15 @@ pub enum QualityOutcome {
 /// to the evidence ledger or tracing subscriber.
 pub struct CircuitBreaker {
     config: CircuitBreakerConfig,
-    /// Current state: 0=Closed, 1=Open, 2=HalfOpen.
-    state: AtomicU32,
+    /// Packed state: bits 0..1 are `CircuitState`, bit 2 is the `HalfOpen`
+    /// probe-occupied flag, and the remaining high bits are a monotonically
+    /// increasing epoch. Keeping the probe bit and epoch in one atomic makes
+    /// admission and epoch invalidation indivisible.
+    state: AtomicU64,
+    /// Serializes the short state-machine critical sections so probe slot
+    /// release, probe success accounting, and epoch invalidation cannot
+    /// interleave. It is never held across quality-tier work.
+    state_mutex: Mutex<()>,
     /// Consecutive failure count.
     consecutive_failures: AtomicU32,
     /// Consecutive success count (used in `HalfOpen` state).
@@ -196,7 +284,8 @@ impl CircuitBreaker {
     pub fn new(config: CircuitBreakerConfig) -> Self {
         Self {
             config,
-            state: AtomicU32::new(CircuitState::Closed as u32),
+            state: AtomicU64::new(Self::pack_state(CircuitState::Closed, 0, false)),
+            state_mutex: Mutex::new(()),
             consecutive_failures: AtomicU32::new(0),
             consecutive_successes: AtomicU32::new(0),
             last_trip_time_ms: AtomicU64::new(0),
@@ -215,43 +304,47 @@ impl CircuitBreaker {
         Self::new(CircuitBreakerConfig::default())
     }
 
-    /// Check whether the quality tier should be skipped for this query.
+    /// Acquire owned admission for quality-tier work.
     ///
-    /// Returns `true` if the circuit is open (quality tier should be skipped),
-    /// along with any evidence records for state transitions.
+    /// Returns `None` when the circuit is open or when another `HalfOpen`
+    /// probe is already in flight. A `Closed` admission is unowned; a
+    /// `HalfOpen` admission carries the single epoch-bound RAII probe permit.
+    /// Acquire this only after all non-breaker quality eligibility checks have
+    /// passed, because the permit is what reserves scarce probe capacity.
     ///
-    /// When the circuit is Open and the half-open interval has elapsed,
-    /// this method transitions to `HalfOpen` and returns `false` to allow
-    /// a single probe query.
-    pub fn should_skip_quality(&self) -> (bool, Vec<EvidenceRecord>) {
+    /// The probe-occupied bit, state, and epoch are one atomic word. Winning
+    /// the `Open → HalfOpen` transition and taking the first probe slot is
+    /// therefore indivisible, and any later state transition invalidates the
+    /// permit's epoch without a separate flag that could drift.
+    pub fn acquire_quality_admission(&self) -> (Option<QualityAdmission<'_>>, Vec<EvidenceRecord>) {
         if !self.config.enabled {
-            return (false, Vec::new());
+            return (Some(self.closed_admission()), Vec::new());
         }
 
-        let state = self.current_state();
-        match state {
-            CircuitState::Closed => (false, Vec::new()),
+        let _state_guard = self.lock_state();
+        loop {
+            let packed = self.state.load(Ordering::Acquire);
+            let (state, epoch, probe_occupied) = Self::unpack_state(packed);
+            match state {
+                CircuitState::Closed => {
+                    return (Some(self.closed_admission()), Vec::new());
+                }
+                CircuitState::Open => {
+                    let elapsed_ms = self.elapsed_ms();
+                    let trip_time = self.last_trip_time_ms.load(Ordering::Acquire);
+                    if elapsed_ms.saturating_sub(trip_time) < self.config.half_open_interval_ms {
+                        self.skip_count.fetch_add(1, Ordering::Relaxed);
+                        return (None, Vec::new());
+                    }
 
-            CircuitState::Open => {
-                let elapsed_ms = self.elapsed_ms();
-                let trip_time = self.last_trip_time_ms.load(Ordering::Acquire);
-
-                if elapsed_ms.saturating_sub(trip_time) >= self.config.half_open_interval_ms {
-                    // Transition Open → HalfOpen for a probe.
-                    // Use CAS so exactly one thread wins the race; losers
-                    // fall through to skip (avoiding multiple probe queries).
+                    let probe_epoch = Self::next_epoch(epoch);
+                    let desired = Self::pack_state(CircuitState::HalfOpen, probe_epoch, true);
                     if self
                         .state
-                        .compare_exchange(
-                            CircuitState::Open as u32,
-                            CircuitState::HalfOpen as u32,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
+                        .compare_exchange(packed, desired, Ordering::AcqRel, Ordering::Acquire)
                         .is_err()
                     {
-                        self.skip_count.fetch_add(1, Ordering::Relaxed);
-                        return (true, Vec::new());
+                        continue;
                     }
                     self.consecutive_successes.store(0, Ordering::Release);
                     self.probe_count.fetch_add(1, Ordering::Relaxed);
@@ -266,99 +359,51 @@ impl CircuitBreaker {
                     )
                     .with_action(PipelineAction::ProbeQuality);
 
-                    (false, vec![evidence])
-                } else {
-                    self.skip_count.fetch_add(1, Ordering::Relaxed);
-                    (true, Vec::new())
+                    return (Some(self.probe_admission(probe_epoch)), vec![evidence]);
                 }
-            }
-
-            CircuitState::HalfOpen => {
-                // Allow the probe query through
-                (false, Vec::new())
+                CircuitState::HalfOpen => {
+                    if probe_occupied {
+                        self.skip_count.fetch_add(1, Ordering::Relaxed);
+                        return (None, Vec::new());
+                    }
+                    let desired = Self::pack_state(CircuitState::HalfOpen, epoch, true);
+                    if self
+                        .state
+                        .compare_exchange(packed, desired, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    self.probe_count.fetch_add(1, Ordering::Relaxed);
+                    return (Some(self.probe_admission(epoch)), Vec::new());
+                }
             }
         }
     }
 
-    /// Record the outcome of a quality-tier attempt.
+    /// Record the outcome of ordinary quality work admitted while `Closed`.
     ///
-    /// Call this after every quality-tier operation (whether it succeeded or
-    /// failed) to update the circuit breaker state machine.
+    /// `HalfOpen` outcomes are accepted only through an epoch-bound
+    /// [`QualityAdmission`]. Calling this method directly in `HalfOpen` or
+    /// `Open` is deliberately a no-op: an unowned outcome cannot prove which
+    /// probe epoch it belongs to and must never reset or reopen the circuit.
     ///
     /// Returns evidence records for any state transitions.
     pub fn record_outcome(&self, outcome: &QualityOutcome) -> Vec<EvidenceRecord> {
-        if !self.config.enabled {
+        if !self.config.enabled || self.current_state() != CircuitState::Closed {
             return Vec::new();
         }
 
-        let is_failure = match outcome {
-            QualityOutcome::Success {
-                latency_ms,
-                tau_improvement,
-            } => {
-                *latency_ms > self.config.latency_threshold_ms
-                    // NaN tau_improvement or NaN improvement_threshold → treat as
-                    // failure (we cannot confirm quality tier was useful).
-                    || !tau_improvement.is_finite()
-                    || *tau_improvement < self.config.improvement_threshold
+        if self.outcome_is_failure(outcome) {
+            let failures = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
+            if failures >= self.config.failure_threshold {
+                return self.trip();
             }
-            QualityOutcome::Slow { .. }
-            | QualityOutcome::NotUseful { .. }
-            | QualityOutcome::Error => true,
-        };
-
-        let state = self.current_state();
-
-        match state {
-            CircuitState::Closed => {
-                if is_failure {
-                    let failures = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
-                    if failures >= self.config.failure_threshold {
-                        return self.trip();
-                    }
-                } else {
-                    // Reset failure count on success
-                    self.consecutive_failures.store(0, Ordering::Release);
-                }
-                Vec::new()
-            }
-
-            CircuitState::HalfOpen => {
-                if is_failure {
-                    // Probe failed → back to Open
-                    self.state
-                        .store(CircuitState::Open as u32, Ordering::Release);
-                    self.last_trip_time_ms
-                        .store(self.elapsed_ms(), Ordering::Release);
-                    self.consecutive_failures.store(0, Ordering::Release);
-
-                    let evidence = EvidenceRecord::new(
-                        EvidenceEventType::Transition,
-                        ReasonCode::DECISION_PROBE_FAILURE,
-                        "Probe query failed; circuit breaker re-opened",
-                        Severity::Warn,
-                        PipelineState::CircuitOpen,
-                        "circuit_breaker",
-                    )
-                    .with_action(PipelineAction::OpenCircuit);
-
-                    vec![evidence]
-                } else {
-                    self.probe_success_count.fetch_add(1, Ordering::Relaxed);
-                    let successes = self.consecutive_successes.fetch_add(1, Ordering::AcqRel) + 1;
-                    if successes >= self.config.reset_threshold {
-                        return self.reset();
-                    }
-                    Vec::new()
-                }
-            }
-
-            CircuitState::Open => {
-                // Shouldn't normally happen (quality tier was skipped),
-                // but be defensive.
-                Vec::new()
-            }
+        } else {
+            // Reset failure count on success
+            self.consecutive_failures.store(0, Ordering::Release);
         }
+        Vec::new()
     }
 
     /// Get the current state of the circuit breaker.
@@ -409,11 +454,11 @@ impl CircuitBreaker {
 
     /// Manually trip the circuit breaker (for testing or operator override).
     ///
-    /// Unconditionally transitions to Open regardless of current state.
-    /// Returns evidence records for the state transition.
+    /// Unconditionally transitions to Open regardless of current state,
+    /// invalidating every outstanding probe permit. Returns evidence records
+    /// for the state transition.
     pub fn force_open(&self) -> Vec<EvidenceRecord> {
-        self.state
-            .store(CircuitState::Open as u32, Ordering::Release);
+        self.transition_state(CircuitState::Open);
         self.last_trip_time_ms
             .store(self.elapsed_ms(), Ordering::Release);
         self.consecutive_failures.store(0, Ordering::Release);
@@ -435,11 +480,11 @@ impl CircuitBreaker {
 
     /// Manually reset the circuit breaker (for testing or operator override).
     ///
-    /// Unconditionally transitions to Closed regardless of current state.
-    /// Returns evidence records for the state transition.
+    /// Unconditionally transitions to Closed regardless of current state,
+    /// invalidating every outstanding probe permit. Returns evidence records
+    /// for the state transition.
     pub fn force_close(&self) -> Vec<EvidenceRecord> {
-        self.state
-            .store(CircuitState::Closed as u32, Ordering::Release);
+        self.transition_state(CircuitState::Closed);
         self.consecutive_failures.store(0, Ordering::Release);
         self.consecutive_successes.store(0, Ordering::Release);
         self.reset_count.fetch_add(1, Ordering::Relaxed);
@@ -460,8 +505,57 @@ impl CircuitBreaker {
 
     // ─── Internal ───────────────────────────────────────────────────
 
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.state_mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    const STATE_MASK: u64 = 0b11;
+    const PROBE_OCCUPIED: u64 = 0b100;
+    const EPOCH_SHIFT: u32 = 3;
+
+    const fn pack_state(state: CircuitState, epoch: u64, probe_occupied: bool) -> u64 {
+        (epoch << Self::EPOCH_SHIFT)
+            | state as u64
+            | if probe_occupied {
+                Self::PROBE_OCCUPIED
+            } else {
+                0
+            }
+    }
+
+    const fn unpack_state(packed: u64) -> (CircuitState, u64, bool) {
+        (
+            CircuitState::from_u64(packed & Self::STATE_MASK),
+            packed >> Self::EPOCH_SHIFT,
+            (packed & Self::PROBE_OCCUPIED) != 0,
+        )
+    }
+
+    const fn next_epoch(epoch: u64) -> u64 {
+        epoch.wrapping_add(1)
+    }
+
+    fn closed_admission(&self) -> QualityAdmission<'_> {
+        QualityAdmission {
+            breaker: self,
+            probe: None,
+        }
+    }
+
+    fn probe_admission(&self, epoch: u64) -> QualityAdmission<'_> {
+        QualityAdmission {
+            breaker: self,
+            probe: Some(QualityProbePermit {
+                breaker: self,
+                epoch,
+            }),
+        }
+    }
+
     fn current_state(&self) -> CircuitState {
-        CircuitState::from_u32(self.state.load(Ordering::Acquire))
+        Self::unpack_state(self.state.load(Ordering::Acquire)).0
     }
 
     #[allow(clippy::cast_possible_truncation)] // u128→u64: uptime >584M years would truncate
@@ -469,80 +563,194 @@ impl CircuitBreaker {
         self.epoch.elapsed().as_millis() as u64
     }
 
-    fn trip(&self) -> Vec<EvidenceRecord> {
-        // CAS Closed→Open: if another thread already tripped, skip duplicate.
-        if self
-            .state
-            .compare_exchange(
-                CircuitState::Closed as u32,
-                CircuitState::Open as u32,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return Vec::new();
+    fn outcome_is_failure(&self, outcome: &QualityOutcome) -> bool {
+        match outcome {
+            QualityOutcome::Success {
+                latency_ms,
+                tau_improvement,
+            } => {
+                *latency_ms > self.config.latency_threshold_ms
+                    // NaN tau_improvement or NaN improvement_threshold → treat as
+                    // failure (we cannot confirm quality tier was useful).
+                    || !tau_improvement.is_finite()
+                    || *tau_improvement < self.config.improvement_threshold
+            }
+            QualityOutcome::Slow { .. }
+            | QualityOutcome::NotUseful { .. }
+            | QualityOutcome::Error => true,
         }
-        self.last_trip_time_ms
-            .store(self.elapsed_ms(), Ordering::Release);
-        self.consecutive_failures.store(0, Ordering::Release);
-        self.trip_count.fetch_add(1, Ordering::Relaxed);
-
-        let evidence = EvidenceRecord::new(
-            EvidenceEventType::Transition,
-            ReasonCode::CIRCUIT_OPEN_FAILURES,
-            format!(
-                "Quality tier failed {} consecutive times; circuit breaker tripped",
-                self.config.failure_threshold,
-            ),
-            Severity::Warn,
-            PipelineState::CircuitOpen,
-            "circuit_breaker",
-        )
-        .with_action(PipelineAction::OpenCircuit);
-
-        tracing::warn!(
-            failures = self.config.failure_threshold,
-            "circuit breaker tripped: quality tier disabled"
-        );
-
-        vec![evidence]
     }
 
-    fn reset(&self) -> Vec<EvidenceRecord> {
-        // CAS HalfOpen→Closed: if another thread already reset, skip duplicate.
-        if self
-            .state
-            .compare_exchange(
-                CircuitState::HalfOpen as u32,
-                CircuitState::Closed as u32,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
+    fn transition_state(&self, target: CircuitState) {
+        let _state_guard = self.lock_state();
+        loop {
+            let packed = self.state.load(Ordering::Acquire);
+            let (_, epoch, _) = Self::unpack_state(packed);
+            let desired = Self::pack_state(target, Self::next_epoch(epoch), false);
+            if self
+                .state
+                .compare_exchange(packed, desired, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    fn release_probe(&self, probe_epoch: u64) {
+        let _state_guard = self.lock_state();
+        loop {
+            let packed = self.state.load(Ordering::Acquire);
+            let (state, epoch, occupied) = Self::unpack_state(packed);
+            if state != CircuitState::HalfOpen || epoch != probe_epoch || !occupied {
+                return;
+            }
+            let desired = Self::pack_state(CircuitState::HalfOpen, epoch, false);
+            if self
+                .state
+                .compare_exchange(packed, desired, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    fn record_probe_outcome(
+        &self,
+        probe_epoch: u64,
+        outcome: &QualityOutcome,
+    ) -> Vec<EvidenceRecord> {
+        if !self.config.enabled {
             return Vec::new();
         }
-        self.consecutive_failures.store(0, Ordering::Release);
-        self.consecutive_successes.store(0, Ordering::Release);
-        self.reset_count.fetch_add(1, Ordering::Relaxed);
+        let is_failure = self.outcome_is_failure(outcome);
 
-        let evidence = EvidenceRecord::new(
-            EvidenceEventType::Transition,
-            ReasonCode::CIRCUIT_CLOSE_RECOVERY,
-            format!(
-                "Quality tier recovered after {} consecutive successful probes; circuit breaker reset",
-                self.config.reset_threshold,
-            ),
-            Severity::Info,
-            PipelineState::Nominal,
-            "circuit_breaker",
-        )
-        .with_action(PipelineAction::CloseCircuit);
+        let _state_guard = self.lock_state();
+        loop {
+            let packed = self.state.load(Ordering::Acquire);
+            let (state, epoch, occupied) = Self::unpack_state(packed);
+            if state != CircuitState::HalfOpen || epoch != probe_epoch || !occupied {
+                // Stale or unowned completion: the epoch is the only thing
+                // that can prove this outcome belongs to the live probe.
+                return Vec::new();
+            }
 
-        tracing::info!("circuit breaker reset: quality tier re-enabled");
+            if is_failure {
+                let desired = Self::pack_state(CircuitState::Open, Self::next_epoch(epoch), false);
+                if self
+                    .state
+                    .compare_exchange(packed, desired, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    continue;
+                }
+                self.last_trip_time_ms
+                    .store(self.elapsed_ms(), Ordering::Release);
+                self.consecutive_failures.store(0, Ordering::Release);
+                self.consecutive_successes.store(0, Ordering::Release);
 
-        vec![evidence]
+                let evidence = EvidenceRecord::new(
+                    EvidenceEventType::Transition,
+                    ReasonCode::DECISION_PROBE_FAILURE,
+                    "Probe query failed; circuit breaker re-opened",
+                    Severity::Warn,
+                    PipelineState::CircuitOpen,
+                    "circuit_breaker",
+                )
+                .with_action(PipelineAction::OpenCircuit);
+
+                return vec![evidence];
+            }
+
+            let successes = self
+                .consecutive_successes
+                .load(Ordering::Acquire)
+                .saturating_add(1);
+            let should_reset = successes >= self.config.reset_threshold;
+            let desired = if should_reset {
+                Self::pack_state(CircuitState::Closed, Self::next_epoch(epoch), false)
+            } else {
+                Self::pack_state(CircuitState::HalfOpen, epoch, false)
+            };
+            if self
+                .state
+                .compare_exchange(packed, desired, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+
+            self.probe_success_count.fetch_add(1, Ordering::Relaxed);
+            if should_reset {
+                self.consecutive_failures.store(0, Ordering::Release);
+                self.consecutive_successes.store(0, Ordering::Release);
+                self.reset_count.fetch_add(1, Ordering::Relaxed);
+
+                let evidence = EvidenceRecord::new(
+                    EvidenceEventType::Transition,
+                    ReasonCode::CIRCUIT_CLOSE_RECOVERY,
+                    format!(
+                        "Quality tier recovered after {} consecutive successful probes; circuit breaker reset",
+                        self.config.reset_threshold,
+                    ),
+                    Severity::Info,
+                    PipelineState::Nominal,
+                    "circuit_breaker",
+                )
+                .with_action(PipelineAction::CloseCircuit);
+
+                tracing::info!("circuit breaker reset: quality tier re-enabled");
+                return vec![evidence];
+            }
+
+            self.consecutive_successes
+                .store(successes, Ordering::Release);
+            return Vec::new();
+        }
+    }
+
+    fn trip(&self) -> Vec<EvidenceRecord> {
+        let _state_guard = self.lock_state();
+        loop {
+            let packed = self.state.load(Ordering::Acquire);
+            let (state, epoch, _) = Self::unpack_state(packed);
+            if state != CircuitState::Closed {
+                return Vec::new();
+            }
+            let desired = Self::pack_state(CircuitState::Open, Self::next_epoch(epoch), false);
+            if self
+                .state
+                .compare_exchange(packed, desired, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            self.last_trip_time_ms
+                .store(self.elapsed_ms(), Ordering::Release);
+            self.consecutive_failures.store(0, Ordering::Release);
+            self.trip_count.fetch_add(1, Ordering::Relaxed);
+
+            let evidence = EvidenceRecord::new(
+                EvidenceEventType::Transition,
+                ReasonCode::CIRCUIT_OPEN_FAILURES,
+                format!(
+                    "Quality tier failed {} consecutive times; circuit breaker tripped",
+                    self.config.failure_threshold,
+                ),
+                Severity::Warn,
+                PipelineState::CircuitOpen,
+                "circuit_breaker",
+            )
+            .with_action(PipelineAction::OpenCircuit);
+
+            tracing::warn!(
+                failures = self.config.failure_threshold,
+                "circuit breaker tripped: quality tier disabled"
+            );
+
+            return vec![evidence];
+        }
     }
 }
 
@@ -591,6 +799,13 @@ mod tests {
         }
     }
 
+    fn acquire_quality(
+        cb: &CircuitBreaker,
+    ) -> (bool, Option<QualityAdmission<'_>>, Vec<EvidenceRecord>) {
+        let (admission, evidence) = cb.acquire_quality_admission();
+        (admission.is_none(), admission, evidence)
+    }
+
     // ─── Initial State ──────────────────────────────────────────────
 
     #[test]
@@ -605,8 +820,9 @@ mod tests {
     #[test]
     fn closed_does_not_skip_quality() {
         let cb = CircuitBreaker::new(test_config());
-        let (skip, evidence) = cb.should_skip_quality();
+        let (skip, admission, evidence) = acquire_quality(&cb);
         assert!(!skip);
+        assert!(admission.is_some());
         assert!(evidence.is_empty());
     }
 
@@ -722,8 +938,9 @@ mod tests {
         assert!(cb.is_open());
 
         // Should skip quality
-        let (skip, _) = cb.should_skip_quality();
+        let (skip, admission, _) = acquire_quality(&cb);
         assert!(skip);
+        assert!(admission.is_none());
     }
 
     // ─── Half-Open Transition ───────────────────────────────────────
@@ -746,8 +963,9 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
 
         // Should transition to half-open
-        let (skip, evidence) = cb.should_skip_quality();
+        let (skip, admission, evidence) = acquire_quality(&cb);
         assert!(!skip);
+        assert!(admission.as_ref().is_some_and(QualityAdmission::is_probe));
         assert!(cb.is_half_open());
         assert!(!evidence.is_empty());
         assert_eq!(evidence[0].pipeline_state, PipelineState::Probing);
@@ -771,20 +989,24 @@ mod tests {
 
         // Wait and transition to half-open
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let (skip, _) = cb.should_skip_quality();
+        let (skip, first, _) = acquire_quality(&cb);
         assert!(!skip);
         assert!(cb.is_half_open());
 
-        // First success
-        let evidence = cb.record_outcome(&QualityOutcome::Success {
+        // First success releases the probe slot without closing the circuit.
+        let first = first.expect("first probe admission");
+        let evidence = first.record_outcome(&QualityOutcome::Success {
             latency_ms: 100,
             tau_improvement: 0.1,
         });
         assert!(evidence.is_empty()); // Not enough successes yet
         assert!(cb.is_half_open());
 
-        // Second success resets
-        let evidence = cb.record_outcome(&QualityOutcome::Success {
+        // The next success is a separately admitted probe in the same epoch.
+        let (skip, second, _) = acquire_quality(&cb);
+        assert!(!skip);
+        let second = second.expect("second probe admission");
+        let evidence = second.record_outcome(&QualityOutcome::Success {
             latency_ms: 100,
             tau_improvement: 0.1,
         });
@@ -808,11 +1030,13 @@ mod tests {
 
         // Wait and transition to half-open
         std::thread::sleep(std::time::Duration::from_millis(20));
-        cb.should_skip_quality();
+        let (_, admission, _) = acquire_quality(&cb);
         assert!(cb.is_half_open());
 
         // Failure in half-open → back to open
-        let evidence = cb.record_outcome(&QualityOutcome::Error);
+        let evidence = admission
+            .expect("probe admission")
+            .record_outcome(&QualityOutcome::Error);
         assert!(cb.is_open());
         assert!(!evidence.is_empty());
         assert_eq!(evidence[0].reason_code.as_str(), "decision.probe.failure");
@@ -834,8 +1058,9 @@ mod tests {
             assert!(evidence.is_empty());
         }
 
-        let (skip, _) = cb.should_skip_quality();
+        let (skip, admission, _) = acquire_quality(&cb);
         assert!(!skip);
+        assert!(admission.is_some());
     }
 
     // ─── Metrics ────────────────────────────────────────────────────
@@ -860,8 +1085,8 @@ mod tests {
         assert_eq!(cb.metrics().trips, 1);
 
         // Skip some queries
-        cb.should_skip_quality();
-        cb.should_skip_quality();
+        let _ = acquire_quality(&cb);
+        let _ = acquire_quality(&cb);
         assert_eq!(cb.metrics().queries_skipped, 2);
     }
 
@@ -881,14 +1106,16 @@ mod tests {
 
         // Wait and probe
         std::thread::sleep(std::time::Duration::from_millis(20));
-        cb.should_skip_quality();
+        let (_, admission, _) = acquire_quality(&cb);
         assert_eq!(cb.metrics().probes_attempted, 1);
 
         // Successful probe
-        cb.record_outcome(&QualityOutcome::Success {
-            latency_ms: 100,
-            tau_improvement: 0.1,
-        });
+        let _ = admission
+            .expect("probe admission")
+            .record_outcome(&QualityOutcome::Success {
+                latency_ms: 100,
+                tau_improvement: 0.1,
+            });
         assert_eq!(cb.metrics().probes_succeeded, 1);
     }
 
@@ -907,11 +1134,13 @@ mod tests {
         }
 
         std::thread::sleep(std::time::Duration::from_millis(20));
-        cb.should_skip_quality();
-        cb.record_outcome(&QualityOutcome::Success {
-            latency_ms: 100,
-            tau_improvement: 0.1,
-        });
+        let (_, admission, _) = acquire_quality(&cb);
+        let _ = admission
+            .expect("probe admission")
+            .record_outcome(&QualityOutcome::Success {
+                latency_ms: 100,
+                tau_improvement: 0.1,
+            });
 
         assert_eq!(cb.metrics().resets, 1);
         assert_eq!(cb.metrics().trips, 1);
@@ -1003,7 +1232,7 @@ mod tests {
 
         // Phase 1: Closed
         assert!(cb.is_closed());
-        let (skip, _) = cb.should_skip_quality();
+        let (skip, _, _) = acquire_quality(&cb);
         assert!(!skip);
 
         // Phase 2: Trip → Open
@@ -1012,20 +1241,23 @@ mod tests {
         assert!(cb.is_open());
 
         // Phase 3: Skip queries while open
-        let (skip, _) = cb.should_skip_quality();
+        let (skip, admission, _) = acquire_quality(&cb);
         assert!(skip);
+        assert!(admission.is_none());
 
         // Phase 4: Wait → HalfOpen
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let (skip, _) = cb.should_skip_quality();
+        let (skip, admission, _) = acquire_quality(&cb);
         assert!(!skip);
         assert!(cb.is_half_open());
 
         // Phase 5: Probe succeeds → Closed
-        cb.record_outcome(&QualityOutcome::Success {
-            latency_ms: 50,
-            tau_improvement: 0.2,
-        });
+        let _ = admission
+            .expect("probe admission")
+            .record_outcome(&QualityOutcome::Success {
+                latency_ms: 50,
+                tau_improvement: 0.2,
+            });
         assert!(cb.is_closed());
 
         // Verify metrics tell the full story
@@ -1146,12 +1378,14 @@ mod tests {
 
             // Wait and recover
             std::thread::sleep(std::time::Duration::from_millis(20));
-            cb.should_skip_quality();
+            let (_, admission, _) = acquire_quality(&cb);
             assert!(cb.is_half_open());
-            cb.record_outcome(&QualityOutcome::Success {
-                latency_ms: 50,
-                tau_improvement: 0.2,
-            });
+            let _ = admission
+                .expect("probe admission")
+                .record_outcome(&QualityOutcome::Success {
+                    latency_ms: 50,
+                    tau_improvement: 0.2,
+                });
             assert!(cb.is_closed());
 
             assert_eq!(cb.metrics().trips, cycle + 1);
@@ -1197,29 +1431,166 @@ mod tests {
 
         // Wait -> HalfOpen -> Probing
         std::thread::sleep(std::time::Duration::from_millis(20));
-        cb.should_skip_quality();
+        let (_, _admission, _) = acquire_quality(&cb);
         assert_eq!(cb.pipeline_state(), PipelineState::Probing);
     }
 
     #[test]
-    fn half_open_does_not_skip() {
+    fn half_open_admits_one_probe_and_dropped_permit_releases_slot() {
         let config = CircuitBreakerConfig {
             half_open_interval_ms: 10,
             ..test_config()
         };
         let cb = CircuitBreaker::new(config);
 
-        // Trip and transition to half-open
+        // Trip and transition to half-open.
         for _ in 0..3 {
             cb.record_outcome(&QualityOutcome::Error);
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
-        cb.should_skip_quality(); // transitions to HalfOpen
-
-        // Second call in HalfOpen should still not skip
-        let (skip, evidence) = cb.should_skip_quality();
+        let (skip, first, evidence) = acquire_quality(&cb);
         assert!(!skip);
+        assert!(first.as_ref().is_some_and(QualityAdmission::is_probe));
+        assert!(!evidence.is_empty());
+
+        // A concurrent query cannot pile onto the live HalfOpen probe.
+        let (skip, concurrent, evidence) = acquire_quality(&cb);
+        assert!(skip);
+        assert!(concurrent.is_none());
         assert!(evidence.is_empty());
+
+        // Dropping the future/query before it records an outcome releases the
+        // slot without manufacturing either a success or a failure.
+        drop(first);
+        let (skip, replacement, _) = acquire_quality(&cb);
+        assert!(!skip);
+        assert!(replacement.as_ref().is_some_and(QualityAdmission::is_probe));
+        let metrics = cb.metrics();
+        assert_eq!(metrics.probes_attempted, 2);
+        assert_eq!(metrics.probes_succeeded, 0);
+        assert!(cb.is_half_open());
+    }
+
+    #[test]
+    fn half_open_probe_admission_is_single_flight_across_threads() {
+        let config = CircuitBreakerConfig {
+            half_open_interval_ms: 10,
+            ..test_config()
+        };
+        let cb = std::sync::Arc::new(CircuitBreaker::new(config));
+        for _ in 0..3 {
+            cb.record_outcome(&QualityOutcome::Error);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        const THREADS: usize = 8;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let mut handles = Vec::new();
+        for _ in 0..THREADS {
+            let cb = std::sync::Arc::clone(&cb);
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let (admission, _) = cb.acquire_quality_admission();
+                let admitted = admission.is_some();
+                // Keep any winning permit occupied until every contender has
+                // made its admission decision.
+                barrier.wait();
+                admitted
+            }));
+        }
+
+        let winners = handles
+            .into_iter()
+            .map(|handle| usize::from(handle.join().expect("admission thread")))
+            .sum::<usize>();
+        assert_eq!(winners, 1);
+        let metrics = cb.metrics();
+        assert_eq!(metrics.probes_attempted, 1);
+        assert_eq!(metrics.queries_skipped, (THREADS - 1) as u64);
+        assert!(cb.is_half_open());
+    }
+
+    #[test]
+    fn stale_epoch_probe_outcomes_cannot_acknowledge_or_reopen_new_epoch() {
+        let config = CircuitBreakerConfig {
+            half_open_interval_ms: 10,
+            reset_threshold: 1,
+            ..test_config()
+        };
+        let cb = CircuitBreaker::new(config);
+
+        for _ in 0..3 {
+            cb.record_outcome(&QualityOutcome::Error);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Hold a permit across an operator state transition. The transition
+        // advances the epoch, making this completed-later probe stale.
+        let (_, stale_success, _) = acquire_quality(&cb);
+        let stale_success = stale_success.expect("old-epoch admission");
+
+        cb.force_open();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (_, live, _) = acquire_quality(&cb);
+        let live = live.expect("new-epoch probe admission");
+
+        let evidence = stale_success.record_outcome(&QualityOutcome::Success {
+            latency_ms: 50,
+            tau_improvement: 0.5,
+        });
+        assert!(evidence.is_empty());
+        assert!(cb.is_half_open());
+        assert_eq!(cb.metrics().probes_succeeded, 0);
+        assert_eq!(cb.metrics().resets, 0);
+
+        // The live permit remains valid after the stale write is ignored.
+        let evidence = live.record_outcome(&QualityOutcome::Success {
+            latency_ms: 50,
+            tau_improvement: 0.5,
+        });
+        assert!(!evidence.is_empty());
+        assert!(cb.is_closed());
+        assert_eq!(cb.metrics().resets, 1);
+
+        // A stale failure from an invalidated probe must not reopen a newer
+        // epoch either.
+        for _ in 0..3 {
+            cb.record_outcome(&QualityOutcome::Error);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (_, stale_failure, _) = acquire_quality(&cb);
+        let stale_failure = stale_failure.expect("old failing-epoch admission");
+        cb.force_open();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (_, live_failure_probe, _) = acquire_quality(&cb);
+        assert!(live_failure_probe.is_some());
+        let evidence = stale_failure.record_outcome(&QualityOutcome::Error);
+        assert!(evidence.is_empty());
+        assert!(cb.is_half_open());
+    }
+
+    #[test]
+    fn unowned_halfopen_completion_is_ignored() {
+        let config = CircuitBreakerConfig {
+            half_open_interval_ms: 10,
+            reset_threshold: 1,
+            ..test_config()
+        };
+        let cb = CircuitBreaker::new(config);
+        for _ in 0..3 {
+            cb.record_outcome(&QualityOutcome::Error);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (_, admission, _) = acquire_quality(&cb);
+        assert!(admission.is_some());
+
+        let evidence = cb.record_outcome(&QualityOutcome::Success {
+            latency_ms: 50,
+            tau_improvement: 0.5,
+        });
+        assert!(evidence.is_empty());
+        assert!(cb.is_half_open());
+        assert_eq!(cb.metrics().probes_succeeded, 0);
     }
 
     #[test]

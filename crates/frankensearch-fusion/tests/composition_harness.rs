@@ -112,8 +112,11 @@ fn circuit_breaker_skip_overrides_phase_gate_refine() {
 
     // Even though phase gate says "always refine", circuit breaker should
     // override by skipping quality tier entirely.
-    let (skip, _) = cb.should_skip_quality();
-    assert!(skip, "circuit breaker should override phase gate");
+    let (admission, _) = cb.acquire_quality_admission();
+    assert!(
+        admission.is_none(),
+        "circuit breaker should override phase gate"
+    );
 
     // This is the correct composition: safety (circuit breaker) > optimization
     // (phase gate). The consumer should check circuit breaker FIRST.
@@ -330,8 +333,8 @@ fn all_controllers_disabled_produces_passthrough() {
     });
 
     // Circuit breaker: never skips.
-    let (skip, evidence) = cb.should_skip_quality();
-    assert!(!skip);
+    let (admission, evidence) = cb.acquire_quality_admission();
+    assert!(admission.is_some());
     assert!(evidence.is_empty());
 
     // Phase gate: no decision.
@@ -363,7 +366,7 @@ fn conflicting_decisions_resolve_via_priority() {
         });
     }
 
-    let cb_skip = cb.should_skip_quality().0;
+    let cb_skip = cb.acquire_quality_admission().0.is_none();
     let gate_skip = gate.should_skip_quality();
 
     // Circuit breaker allows (closed), phase gate says skip.
@@ -470,7 +473,7 @@ fn pipeline_state_reflects_worst_controller() {
 
     // Wait for half-open.
     std::thread::sleep(std::time::Duration::from_millis(20));
-    cb.should_skip_quality(); // triggers transition
+    let _probe = cb.acquire_quality_admission(); // triggers transition
     assert_eq!(cb.pipeline_state(), PipelineState::Probing);
 }
 

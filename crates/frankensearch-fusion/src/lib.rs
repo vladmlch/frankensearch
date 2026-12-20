@@ -61,7 +61,10 @@ pub use calibration::{
     CalibratorConfig, Identity, IsotonicRegression, PlattScaling, ScoreCalibrator,
     TemperatureScaling, compute_brier_score, compute_ece,
 };
-pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitMetrics, QualityOutcome};
+pub use circuit_breaker::{
+    CircuitBreaker, CircuitBreakerConfig, CircuitMetrics, QualityAdmission, QualityOutcome,
+    QualityProbePermit,
+};
 pub use conformal::{
     AdaptiveConformalState, AdaptiveConformalUpdate, ConformalSearchCalibration,
     MondrianConformalCalibration,

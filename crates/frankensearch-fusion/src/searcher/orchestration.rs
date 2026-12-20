@@ -270,23 +270,29 @@ impl TwoTierSearcher {
         // performing a "lexical -> quality rerank" flow.  Skipped when fast
         // embedding failed entirely (phase1_vectors_searched == 0) because the
         // embedding pipeline is degraded and quality refinement would be unreliable.
-        let quality_circuit_open = if self.should_run_quality()
-            && let Some(circuit_breaker) = self.circuit_breaker.as_ref()
-        {
-            let (skip, _evidence) = circuit_breaker.should_skip_quality();
-            skip
-        } else {
-            false
-        };
         let quality_phase_gate_skip =
             self.should_run_quality() && self.phase_gate_should_skip_quality();
-
-        if self.should_run_quality()
-            && !quality_circuit_open
+        let quality_work_eligible = self.should_run_quality()
             && !quality_phase_gate_skip
             && !initial_hits.is_empty()
-            && metrics.phase1_vectors_searched > 0
-        {
+            && metrics.phase1_vectors_searched > 0;
+
+        // Probe capacity is scarce, so admission is deliberately the LAST
+        // eligibility check. If this invocation is cancelled before an outcome
+        // is recorded, the RAII permit drops here and frees the HalfOpen slot.
+        let mut quality_admission = None;
+        let quality_circuit_open = quality_work_eligible
+            && self
+                .circuit_breaker
+                .as_ref()
+                .is_some_and(|circuit_breaker| {
+                    let (admission, _evidence) = circuit_breaker.acquire_quality_admission();
+                    let skip = admission.is_none();
+                    quality_admission = admission;
+                    skip
+                });
+
+        if quality_work_eligible && !quality_circuit_open {
             let phase2_start = Instant::now();
             metrics.quality_embedder_id = self.quality_embedder.as_ref().map(|e| e.id().to_owned());
 
@@ -321,11 +327,11 @@ impl TwoTierSearcher {
                     };
                     metrics.skip_reason = Some(timeout_error.to_string());
                     self.export_error(&timeout_error);
-                    if let Some(circuit_breaker) = self.circuit_breaker.as_ref() {
+                    if let Some(admission) = quality_admission.take() {
                         let outcome = QualityOutcome::Slow {
                             latency_ms: phase2_latency_ms,
                         };
-                        let _ = circuit_breaker.record_outcome(&outcome);
+                        let _ = admission.record_outcome(&outcome);
                     }
                     if let Some(root_request_id) = telemetry_root_request_id.as_deref() {
                         let refinement_failed_event_id = self.emit_search_telemetry(
@@ -384,13 +390,13 @@ impl TwoTierSearcher {
                             &refined_results,
                             query_class,
                         );
-                        if let Some(circuit_breaker) = self.circuit_breaker.as_ref() {
+                        if let Some(admission) = quality_admission.take() {
                             let outcome = QualityOutcome::Success {
                                 latency_ms: u64::try_from(phase2_latency.as_millis())
                                     .unwrap_or(u64::MAX),
                                 tau_improvement: quality_rank_displacement(metrics.kendall_tau),
                             };
-                            let _ = circuit_breaker.record_outcome(&outcome);
+                            let _ = admission.record_outcome(&outcome);
                         }
                         if let Some(root_request_id) = telemetry_root_request_id.as_deref() {
                             let refined_event_id = self.emit_search_telemetry(
@@ -533,8 +539,8 @@ impl TwoTierSearcher {
                         }
                     }
                     Err(SearchError::Cancelled { phase, reason }) => {
-                        if let Some(circuit_breaker) = self.circuit_breaker.as_ref() {
-                            let _ = circuit_breaker.record_outcome(&QualityOutcome::Error);
+                        if let Some(admission) = quality_admission.take() {
+                            let _ = admission.record_outcome(&QualityOutcome::Error);
                         }
                         if let Some(root_request_id) = telemetry_root_request_id.as_deref() {
                             self.emit_session_stop_telemetry(
@@ -553,8 +559,8 @@ impl TwoTierSearcher {
                         metrics.phase2_total_ms = phase2_latency.as_secs_f64() * 1000.0;
                         metrics.skip_reason = Some(format!("{err}"));
                         self.export_error(&err);
-                        if let Some(circuit_breaker) = self.circuit_breaker.as_ref() {
-                            let _ = circuit_breaker.record_outcome(&QualityOutcome::Error);
+                        if let Some(admission) = quality_admission.take() {
+                            let _ = admission.record_outcome(&QualityOutcome::Error);
                         }
                         if let Some(root_request_id) = telemetry_root_request_id.as_deref() {
                             let refinement_failed_event_id = self.emit_search_telemetry(
