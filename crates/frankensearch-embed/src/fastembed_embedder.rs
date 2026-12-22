@@ -328,7 +328,10 @@ impl FastEmbedEmbedder {
                 source: format!("failed to run producer conformance probe: {e}").into(),
             })?;
         for vector in &mut probe {
-            normalize_in_place(vector);
+            normalize_in_place(vector).map_err(|source| SearchError::ModelLoadFailed {
+                path: model_dir.clone(),
+                source: source.into(),
+            })?;
         }
         identity
             .producer
@@ -380,7 +383,10 @@ impl FastEmbedEmbedder {
             });
         }
 
-        normalize_in_place(&mut embedding);
+        normalize_in_place(&mut embedding).map_err(|source| SearchError::EmbeddingFailed {
+            model: self.name.clone(),
+            source: source.into(),
+        })?;
         Ok(embedding)
     }
 
@@ -414,7 +420,10 @@ impl FastEmbedEmbedder {
                     .into(),
                 });
             }
-            normalize_in_place(embedding);
+            normalize_in_place(embedding).map_err(|source| SearchError::EmbeddingFailed {
+                model: self.name.clone(),
+                source: source.into(),
+            })?;
         }
         Ok(embeddings)
     }
@@ -471,9 +480,22 @@ fn embed_checkpoint(cx: &Cx, phase: &'static str) -> SearchResult<()> {
     })
 }
 
-fn normalize_in_place(vec: &mut [f32]) {
-    let norm_sq: f32 = vec.iter().map(|x| x * x).sum();
-    if norm_sq.is_finite() && norm_sq > f32::EPSILON {
+fn normalize_in_place(vec: &mut [f32]) -> Result<(), String> {
+    let mut norm_sq = 0.0f32;
+    for (dimension, &value) in vec.iter().enumerate() {
+        if !value.is_finite() {
+            return Err(format!(
+                "fastembed returned non-finite embedding component at dimension {dimension}: {value}"
+            ));
+        }
+        norm_sq += value * value;
+    }
+    if !norm_sq.is_finite() {
+        return Err(
+            "fastembed embedding L2 norm accumulation overflowed finite f32 range".to_owned(),
+        );
+    }
+    if norm_sq > f32::EPSILON {
         let inv_norm = 1.0 / norm_sq.sqrt();
         for x in vec {
             *x *= inv_norm;
@@ -481,6 +503,7 @@ fn normalize_in_place(vec: &mut [f32]) {
     } else {
         vec.fill(0.0);
     }
+    Ok(())
 }
 
 impl Embedder for FastEmbedEmbedder {
@@ -668,6 +691,51 @@ fn has_required_files(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_in_place_preserves_finite_unit_vector_contract() {
+        let mut vector = vec![3.0, 4.0];
+        normalize_in_place(&mut vector).expect("finite vector normalizes");
+        assert_eq!(vector[0].to_bits(), 0.6f32.to_bits());
+        assert_eq!(vector[1].to_bits(), 0.8f32.to_bits());
+        assert!(vector.iter().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn normalize_in_place_keeps_finite_degenerate_zero_contract() {
+        let mut vector = vec![0.0; 4];
+        normalize_in_place(&mut vector).expect("finite zero vector is degenerate, not non-finite");
+        assert_eq!(vector, vec![0.0; 4]);
+    }
+
+    #[test]
+    fn normalize_in_place_rejects_non_finite_components_without_mutating() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut vector = vec![1.0, bad, -1.0];
+            let original = vector.clone();
+            let error = normalize_in_place(&mut vector).expect_err("non-finite input must error");
+            assert!(error.contains("non-finite"), "unexpected error: {error}");
+            assert_eq!(
+                vector
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                original
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_in_place_rejects_norm_accumulation_overflow() {
+        let mut vector = vec![f32::MAX, f32::MAX];
+        let original = vector.clone();
+        let error = normalize_in_place(&mut vector).expect_err("overflowing norm must error");
+        assert!(error.contains("overflow"), "unexpected error: {error}");
+        assert_eq!(vector, original);
+    }
 
     fn create_stub_model_layout(dir: &Path, use_onnx_subdir: bool) {
         if use_onnx_subdir {

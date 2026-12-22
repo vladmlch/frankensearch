@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -27,6 +28,109 @@ fn native_reranker_disables_serialized_padding_and_keeps_truncation() {
         tokenizer.get_truncation().map(|params| params.max_length),
         Some(super::DEFAULT_MAX_LENGTH)
     );
+}
+
+#[test]
+fn native_embedding_normalization_preserves_finite_and_zero_contracts() {
+    let mut vector = vec![3.0, 4.0];
+    super::model::normalize_finite_embedding(&mut vector).expect("finite vector normalizes");
+    assert_eq!(vector[0].to_bits(), 0.6f32.to_bits());
+    assert_eq!(vector[1].to_bits(), 0.8f32.to_bits());
+
+    let mut zero = vec![0.0; 4];
+    super::model::normalize_finite_embedding(&mut zero)
+        .expect("finite zero vector remains in the registered degenerate contract");
+    assert_eq!(zero, vec![0.0; 4]);
+}
+
+#[test]
+fn native_embedding_normalization_rejects_non_finite_or_overflowing_output() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut vector = vec![1.0, bad, -1.0];
+        let original_bits = vector
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>();
+        let error = super::model::normalize_finite_embedding(&mut vector)
+            .expect_err("non-finite output must be a typed embedding error");
+        assert!(matches!(error, SearchError::EmbeddingFailed { .. }));
+        assert_eq!(
+            vector
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            original_bits
+        );
+    }
+
+    let mut overflowing = vec![f32::MAX, f32::MAX];
+    let original_bits = overflowing
+        .iter()
+        .map(|value| value.to_bits())
+        .collect::<Vec<_>>();
+    let error = super::model::normalize_finite_embedding(&mut overflowing)
+        .expect_err("overflowing output must be a typed embedding error");
+    assert!(matches!(error, SearchError::EmbeddingFailed { .. }));
+    assert_eq!(
+        overflowing
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>(),
+        original_bits
+    );
+}
+
+#[test]
+fn classifier_logits_require_exact_finite_shape() {
+    super::model::validate_finite_logits(&[-2.0, 0.0, 3.0], 3).expect("finite logits");
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let error = super::model::validate_finite_logits(&[0.0, bad], 2)
+            .expect_err("non-finite logit must be a typed rerank error");
+        assert!(matches!(error, SearchError::RerankFailed { .. }));
+    }
+
+    let error = super::model::validate_finite_logits(&[0.0], 2)
+        .expect_err("short classifier output must be a typed rerank error");
+    assert!(matches!(error, SearchError::RerankFailed { .. }));
+}
+
+fn weightless_model() -> super::model::Model {
+    let mut session = ft_api::FrankenTorchSession::new(ft_core::ExecutionMode::Strict);
+    session.no_grad_enter();
+    let weights_boundary = session.autograd_graph_node_count();
+    super::model::Model {
+        s: session,
+        w: HashMap::new(),
+        qw: HashMap::new(),
+        raw_params: HashMap::new(),
+        encoder_layers: 0,
+        weights_boundary,
+    }
+}
+
+#[test]
+fn rerank_forward_truncates_autograd_tape_on_early_error() {
+    let mut model = weightless_model();
+    let boundary = model.weights_boundary;
+    let batch = vec![(vec![1_i64], vec![0_i64])];
+    let error = model
+        .forward_batch(&batch)
+        .expect_err("missing weights must fail after token-index tensor creation");
+    assert!(matches!(error, SearchError::RerankFailed { .. }));
+    assert_eq!(model.s.autograd_graph_node_count(), boundary);
+}
+
+#[test]
+fn embed_forward_truncates_autograd_tape_on_early_error() {
+    let mut model = weightless_model();
+    let boundary = model.weights_boundary;
+    let batch = vec![vec![1_i64]];
+    let error = model
+        .embed_forward(&batch)
+        .expect_err("missing weights must fail after token-index tensor creation");
+    assert!(matches!(error, SearchError::RerankFailed { .. }));
+    assert_eq!(model.s.autograd_graph_node_count(), boundary);
 }
 
 // Explicit producer qualification, not a promise about every GNU libc or

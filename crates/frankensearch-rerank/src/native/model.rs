@@ -4,7 +4,7 @@ use std::sync::Arc;
 use ft_api::FrankenTorchSession;
 use ft_autograd::TensorNodeId;
 
-use frankensearch_core::error::SearchResult;
+use frankensearch_core::error::{SearchError, SearchResult};
 
 #[cfg(test)]
 use super::certificate_trace;
@@ -39,6 +39,66 @@ pub struct Model {
     /// ~25 MB attention tensors per layer; without truncation they would
     /// accumulate for the life of the process).
     pub(super) weights_boundary: usize,
+}
+
+fn embedding_numeric_error(source: impl Into<String>) -> SearchError {
+    SearchError::EmbeddingFailed {
+        model: "frankentorch-native-embedding".to_owned(),
+        source: source.into().into(),
+    }
+}
+
+/// Normalize an embedding in place after proving the operation cannot publish a
+/// non-finite component. Finite zero/degenerate vectors retain the registered
+/// producer's unchanged-zero behavior; NaN, infinity, or f32 accumulation
+/// overflow is a producer failure rather than a vector.
+pub(super) fn normalize_finite_embedding(vector: &mut [f32]) -> SearchResult<()> {
+    let mut norm_sq = 0.0f32;
+    for (dimension, &value) in vector.iter().enumerate() {
+        if !value.is_finite() {
+            return Err(embedding_numeric_error(format!(
+                "native encoder produced non-finite embedding component at dimension {dimension}: {value}"
+            )));
+        }
+        norm_sq += value * value;
+    }
+    if !norm_sq.is_finite() {
+        return Err(embedding_numeric_error(
+            "native encoder embedding L2 norm accumulation overflowed finite f32 range",
+        ));
+    }
+    let norm = norm_sq.sqrt();
+    if norm > 0.0 {
+        let inv = 1.0 / norm;
+        for value in vector {
+            *value *= inv;
+        }
+    }
+    Ok(())
+}
+
+/// Validate the classifier output shape and finite range before any score is
+/// derived from it. A tensor-runtime NaN/Inf is an inference failure, not a
+/// low-confidence rerank score.
+pub(super) fn validate_finite_logits(values: &[f32], expected: usize) -> SearchResult<()> {
+    if values.len() != expected {
+        return Err(rerank_err(
+            "classifier",
+            format!("expected {expected} logits, got {}", values.len()),
+        ));
+    }
+    if let Some((index, value)) = values
+        .iter()
+        .copied()
+        .enumerate()
+        .find(|(_, value)| !value.is_finite())
+    {
+        return Err(rerank_err(
+            "classifier",
+            format!("non-finite logit at batch position {index}: {value}"),
+        ));
+    }
+    Ok(())
 }
 
 impl Model {
@@ -402,6 +462,13 @@ impl Model {
     /// `embedding/matmul/softmax/layer_norm` all stay in the f32 kernels.
     #[cfg(test)]
     pub(super) fn forward(&mut self, ids: &[i64], typ: &[i64]) -> SearchResult<f32> {
+        let result = self.forward_inner(ids, typ);
+        self.s.truncate_autograd_graph(self.weights_boundary);
+        result
+    }
+
+    #[cfg(test)]
+    fn forward_inner(&mut self, ids: &[i64], typ: &[i64]) -> SearchResult<f32> {
         let s_len = ids.len();
         // embeddings: word + position + token_type, then LayerNorm.
         // `index_select(weight, dim=0, indices)` is the embedding lookup; unlike
@@ -462,15 +529,8 @@ impl Model {
             .s
             .tensor_values_f32(logit_t)
             .map_err(|e| rerank_err("classifier.values", e))?;
-        let logit = vals
-            .first()
-            .copied()
-            .ok_or_else(|| rerank_err("classifier", "empty logit output"))?;
-        // Free this forward pass's intermediate tape nodes (everything created
-        // after the weights), keeping the loaded parameters, so the session's
-        // arena does not grow unbounded across rerank calls.
-        self.s.truncate_autograd_graph(self.weights_boundary);
-        Ok(logit)
+        validate_finite_logits(&vals, 1)?;
+        Ok(vals[0])
     }
 
     /// Batched (multi-document) forward — the throughput lever. Returns one raw
@@ -495,6 +555,12 @@ impl Model {
         &mut self,
         batch: &[(Vec<i64>, Vec<i64>)],
     ) -> SearchResult<Vec<f32>> {
+        let result = self.forward_batch_inner(batch);
+        self.s.truncate_autograd_graph(self.weights_boundary);
+        result
+    }
+
+    fn forward_batch_inner(&mut self, batch: &[(Vec<i64>, Vec<i64>)]) -> SearchResult<Vec<f32>> {
         let n_docs = batch.len();
         let lens: Vec<usize> = batch.iter().map(|(ids, _)| ids.len()).collect();
         let total: usize = lens.iter().sum();
@@ -660,13 +726,7 @@ impl Model {
             .s
             .tensor_values_f32(logit_t)
             .map_err(|e| rerank_err("classifier.values", e))?;
-        self.s.truncate_autograd_graph(self.weights_boundary);
-        if vals.len() != n_docs {
-            return Err(rerank_err(
-                "classifier",
-                format!("expected {n_docs} logits, got {}", vals.len()),
-            ));
-        }
+        validate_finite_logits(&vals, n_docs)?;
         Ok(vals)
     }
 
@@ -681,6 +741,12 @@ impl Model {
     /// whole batch goes through the tape-free raw path; there is no CLS-only shortcut
     /// because mean-pooling needs every token's final hidden state.
     pub fn embed_forward(&mut self, batch: &[Vec<i64>]) -> SearchResult<Vec<Vec<f32>>> {
+        let result = self.embed_forward_inner(batch);
+        self.s.truncate_autograd_graph(self.weights_boundary);
+        result
+    }
+
+    fn embed_forward_inner(&mut self, batch: &[Vec<i64>]) -> SearchResult<Vec<Vec<f32>>> {
         let n_docs = batch.len();
         let lens: Vec<usize> = batch.iter().map(Vec::len).collect();
         let total: usize = lens.iter().sum();
@@ -775,7 +841,6 @@ impl Model {
         }
         #[cfg(test)]
         certificate_trace::detail(false);
-        self.s.truncate_autograd_graph(self.weights_boundary);
 
         // Mean-pool each input's token rows → [H], then L2-normalize to a unit vector.
         let mut out = Vec::with_capacity(n_docs);
@@ -794,15 +859,9 @@ impl Model {
                     *a *= inv;
                 }
             }
-            let norm = acc.iter().map(|x| x * x).sum::<f32>().sqrt();
             #[cfg(test)]
             certificate_trace::floats("embedding.mean_pool", &[H], &acc);
-            if norm > 0.0 {
-                let inv = 1.0 / norm;
-                for a in &mut acc {
-                    *a *= inv;
-                }
-            }
+            normalize_finite_embedding(&mut acc)?;
             #[cfg(test)]
             certificate_trace::floats("embedding.output", &[H], &acc);
             out.push(acc);

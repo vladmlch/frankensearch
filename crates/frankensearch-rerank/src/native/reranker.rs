@@ -317,18 +317,11 @@ impl NativeReranker {
             .iter()
             .zip(logits)
             .enumerate()
-            .map(|(rank, (doc, logit))| {
-                let (score, raw_logit) = if logit.is_finite() {
-                    (sigmoid(logit), Some(logit))
-                } else {
-                    (0.0, None)
-                };
-                RerankScore {
-                    doc_id: doc.doc_id.clone(),
-                    score,
-                    original_rank: rank,
-                    raw_logit,
-                }
+            .map(|(rank, (doc, logit))| RerankScore {
+                doc_id: doc.doc_id.clone(),
+                score: sigmoid(logit),
+                original_rank: rank,
+                raw_logit: Some(logit),
             })
             .collect();
         Ok(out)
