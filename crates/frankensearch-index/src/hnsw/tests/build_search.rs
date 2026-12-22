@@ -255,8 +255,12 @@ fn certify_ef_search_wires_conformal_certificate_end_to_end() {
     let index = write_index(&fsvi_path, &vectors).expect("index");
     let ann = HnswIndex::build_from_vector_index(&index, HnswConfig::default()).expect("ann");
     // Calibration queries disjoint from... they're near corpus points, fine for wiring.
+    // The four-candidate grid uses alpha_eff = 0.1 / 4 = 0.025, so the conformal
+    // certificate needs at least 40 calibration queries before it can certify any
+    // positive recall rank. Use 100 so the end-to-end assertion exercises a real
+    // non-trivial simultaneous certificate rather than the conservative zero bound.
     let calibration: Vec<Vec<f32>> = (5..1_600)
-        .step_by(64)
+        .step_by(16)
         .map(|s| normalized_vector(s, 384))
         .collect();
     let candidate_efs = [10usize, 40, 100, 200];
