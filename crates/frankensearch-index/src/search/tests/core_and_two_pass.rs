@@ -31,10 +31,7 @@ fn quantized_two_pass_rejects_non_finite_queries() {
         quantize_i8_query(&[0.0, 0.0]).expect("zero int8 query"),
         [0, 0]
     );
-    assert_eq!(
-        pack_4bit_query(&[0.0, 0.0]).expect("zero 4-bit query"),
-        [0]
-    );
+    assert_eq!(pack_4bit_query(&[0.0, 0.0]).expect("zero 4-bit query"), [0]);
 }
 
 #[test]
@@ -83,6 +80,82 @@ fn int8_two_pass_keep_all_matches_exact() {
             "int8 two-pass (keep-all) must match exact search_top_k for query {qi}"
         );
     }
+}
+
+#[test]
+fn quantized_slabs_use_live_row_scale_and_zero_tombstone_rows() {
+    // A 1000× tombstoned outlier must not crush the precision of the live
+    // corpus. With the live-row maximum of 1.0 the int8 scale is exactly 127
+    // and the 4-bit scale exactly 7; if the tombstone participated both live
+    // half-scale fixtures would round to zero.
+    let path = temp_index_path("quantized-live-row-scale");
+    write_index(
+        &path,
+        &[
+            ("live-one", vec![1.0, 0.0]),
+            ("deleted-outlier", vec![1000.0, 0.0]),
+            ("live-half", vec![0.5, 0.0]),
+            ("live-quarter", vec![0.25, 0.0]),
+        ],
+    )
+    .expect("write index");
+    let mut index = VectorIndex::open(&path).expect("open index");
+    index
+        .soft_delete_batch(&["deleted-outlier"])
+        .expect("tombstone outlier");
+
+    let query = [1.0, 0.0];
+    index
+        .search_top_k_int8_two_pass(&query, 3, 4)
+        .expect("build int8 slab");
+    let int8 = index
+        .vectors_i8
+        .get()
+        .expect("int8 two-pass initializes the slab");
+    let row_of = |doc_id: &str| {
+        (0..4)
+            .find(|&row| index.doc_id_at(row).is_ok_and(|found| found == doc_id))
+            .expect("fixture doc id is present")
+    };
+    let one = row_of("live-one");
+    let deleted = row_of("deleted-outlier");
+    let half = row_of("live-half");
+    let quarter = row_of("live-quarter");
+    assert_eq!(
+        &int8[one * 2..one * 2 + 2],
+        &[127, 0],
+        "live maximum uses full scale"
+    );
+    assert_eq!(
+        &int8[deleted * 2..deleted * 2 + 2],
+        &[0, 0],
+        "tombstoned row is zeroed in place"
+    );
+    assert_eq!(
+        &int8[half * 2..half * 2 + 2],
+        &[64, 0],
+        "live half magnitude keeps precision"
+    );
+    assert_eq!(
+        &int8[quarter * 2..quarter * 2 + 2],
+        &[32, 0],
+        "live quarter magnitude keeps precision"
+    );
+
+    index
+        .search_top_k_4bit_two_pass(&query, 3, 4)
+        .expect("build 4-bit slab");
+    let nibbles = index
+        .vectors_nibbles
+        .get()
+        .expect("4-bit two-pass initializes the slab");
+    assert_eq!(nibbles[one], 0x07, "live maximum uses full 4-bit scale");
+    assert_eq!(nibbles[deleted], 0x00, "tombstoned row is zeroed in place");
+    assert_eq!(nibbles[half], 0x04, "live half magnitude keeps precision");
+    assert_eq!(
+        nibbles[quarter], 0x02,
+        "live quarter magnitude keeps precision"
+    );
 }
 
 #[test]

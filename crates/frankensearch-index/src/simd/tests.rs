@@ -1,5 +1,70 @@
 use super::*;
 
+/// Report whether AVX2+F16C parity code will execute. A missing CPU feature is
+/// explicit in the test output instead of a silent `ok`; setting
+/// `FRANKENSEARCH_REQUIRE_AVX2_F16C=1` makes that skip a hard failure (used by
+/// the qemu AVX2 runtime receipt).
+#[cfg(target_arch = "x86_64")]
+fn avx2_f16c_available(test_name: &str) -> bool {
+    let available = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c");
+    if !available {
+        eprintln!("{test_name}: AVX2_F16C_NOT_PRESENT");
+        assert!(
+            std::env::var_os("FRANKENSEARCH_REQUIRE_AVX2_F16C").is_none(),
+            "{test_name}: FRANKENSEARCH_REQUIRE_AVX2_F16C is set but the CPU lacks AVX2/F16C"
+        );
+    }
+    available
+}
+
+/// Eleven elements exercise one full SIMD octave plus a sub-8 scalar tail and
+/// cover NaN, both infinities, both signed zeroes, subnormals, normal finite
+/// values, and the largest finite f16.
+fn nonfinite_subnormal_f16_fixture() -> Vec<f16> {
+    vec![
+        f16::from_f32(1.0),
+        f16::from_f32(-0.5),
+        f16::NAN,
+        f16::INFINITY,
+        f16::NEG_INFINITY,
+        f16::from_bits(0x0001),
+        f16::from_bits(0x8001),
+        f16::from_f32(0.0),
+        f16::from_f32(-0.0),
+        f16::from_f32(65504.0),
+        f16::from_f32(0.25),
+    ]
+}
+
+/// The portable scalar contract is architecture-independent: NaN and both
+/// infinities neither participate in `max_abs` nor quantize to a clamped
+/// extreme. They always become exact zero; finite magnitudes alone determine
+/// the scale. This test is the aarch64/native counterpart of the x86 AVX2
+/// parity fixtures below.
+#[test]
+fn scalar_quantizers_zero_non_finite_without_scale_poisoning() {
+    let mixed = nonfinite_subnormal_f16_fixture();
+    let slab = quantize_f16_slab_to_i8_generic(&mixed);
+    assert_eq!(slab[2], 0);
+    assert_eq!(slab[3], 0);
+    assert_eq!(slab[4], 0);
+    assert_eq!(slab[9], 127);
+
+    let mut bytes = Vec::with_capacity(mixed.len() * 2);
+    for value in &mixed {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    let byte_slab = quantize_f16_le_bytes_to_i8_generic(&bytes);
+    assert_eq!(byte_slab, slab);
+
+    let dim = mixed.len();
+    let packed = pack_f16_slab_to_4bit_generic(&mixed, dim);
+    assert_eq!(packed[1], 0);
+    assert_eq!(packed[2], 0);
+    assert_eq!(packed[4], 0x70);
+    assert_eq!(packed, pack_f16_le_bytes_to_4bit_generic(&bytes, dim));
+}
+
 /// The runtime AVX2 i8·i8 dot must be bit-identical to the portable `wide`
 /// kernel across every dim shape (full vectors, sub-32 tails, odd lengths) —
 /// integer addition is associative, so the 256-bit reduction equals the
@@ -231,7 +296,7 @@ fn avx2_f32slicedot_matches_generic() {
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn avx2_quantize_i8_matches_generic() {
-    if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c")) {
+    if !avx2_f16c_available("avx2_quantize_i8_matches_generic") {
         return;
     }
     let mut state = 0x51ed_270b_9c4d_a3f8_u64;
@@ -256,6 +321,17 @@ fn avx2_quantize_i8_matches_generic() {
     #[allow(unsafe_code)]
     let avx2_zero = unsafe { quantize_f16_slab_to_i8_avx2(&zeros) };
     assert_eq!(quantize_f16_slab_to_i8_generic(&zeros), avx2_zero);
+
+    let mixed = nonfinite_subnormal_f16_fixture();
+    let generic = quantize_f16_slab_to_i8_generic(&mixed);
+    // SAFETY: avx2+f16c verified present above.
+    #[allow(unsafe_code)]
+    let avx2 = unsafe { quantize_f16_slab_to_i8_avx2(&mixed) };
+    assert_eq!(generic, avx2, "non-finite/subnormal SIMD tail parity");
+    assert_eq!(generic[2], 0, "NaN must quantize to zero");
+    assert_eq!(generic[3], 0, "+Inf must quantize to zero");
+    assert_eq!(generic[4], 0, "-Inf must quantize to zero");
+    assert_eq!(generic[9], 127, "finite f16::MAX must still set the scale");
 }
 
 /// The mmap-backed little-endian f16 byte quantizer must match its scalar
@@ -263,7 +339,7 @@ fn avx2_quantize_i8_matches_generic() {
 #[test]
 #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
 fn avx2_quantize_i8_bytes_matches_generic() {
-    if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c")) {
+    if !avx2_f16c_available("avx2_quantize_i8_bytes_matches_generic") {
         return;
     }
     let mut state = 0x8734_2190_abcd_ef55_u64;
@@ -290,6 +366,21 @@ fn avx2_quantize_i8_bytes_matches_generic() {
     #[allow(unsafe_code)]
     let avx2_zero = unsafe { quantize_f16_le_bytes_to_i8_avx2(&zeros) };
     assert_eq!(quantize_f16_le_bytes_to_i8_generic(&zeros), avx2_zero);
+
+    let mixed = nonfinite_subnormal_f16_fixture();
+    let mut bytes = Vec::with_capacity(mixed.len() * 2);
+    for value in &mixed {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    let generic = quantize_f16_le_bytes_to_i8_generic(&bytes);
+    // SAFETY: avx2+f16c verified present above.
+    #[allow(unsafe_code)]
+    let avx2 = unsafe { quantize_f16_le_bytes_to_i8_avx2(&bytes) };
+    assert_eq!(generic, avx2, "non-finite/subnormal byte SIMD tail parity");
+    assert_eq!(generic[2], 0, "NaN must quantize to zero");
+    assert_eq!(generic[3], 0, "+Inf must quantize to zero");
+    assert_eq!(generic[4], 0, "-Inf must quantize to zero");
+    assert_eq!(generic[9], 127, "finite f16::MAX must still set the scale");
 }
 
 /// The runtime AVX2+F16C 4-bit slab packer must be byte-for-byte identical to
@@ -298,7 +389,7 @@ fn avx2_quantize_i8_bytes_matches_generic() {
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn avx2_pack_4bit_matches_generic() {
-    if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c")) {
+    if !avx2_f16c_available("avx2_pack_4bit_matches_generic") {
         return;
     }
     let mut state = 0xa1b2_c3d4_e5f6_0789_u64;
@@ -321,6 +412,17 @@ fn avx2_pack_4bit_matches_generic() {
             assert_eq!(generic, avx2, "dim={dim} count={count}");
         }
     }
+
+    let mixed = nonfinite_subnormal_f16_fixture();
+    let dim = mixed.len();
+    let generic = pack_f16_slab_to_4bit_generic(&mixed, dim);
+    // SAFETY: avx2+f16c verified present above.
+    #[allow(unsafe_code)]
+    let avx2 = unsafe { pack_f16_slab_to_4bit_avx2(&mixed, dim) };
+    assert_eq!(generic, avx2, "non-finite/subnormal 4-bit SIMD tail parity");
+    assert_eq!(generic[1], 0, "NaN and +Inf nibbles must be zero");
+    assert_eq!(generic[2], 0, "-Inf and subnormal nibbles must be zero");
+    assert_eq!(generic[4], 0x70, "finite f16::MAX must still set the scale");
 }
 
 /// The mmap-backed little-endian f16 byte packer must match the shipped
@@ -328,7 +430,7 @@ fn avx2_pack_4bit_matches_generic() {
 #[test]
 #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
 fn avx2_pack_4bit_bytes_matches_generic() {
-    if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c")) {
+    if !avx2_f16c_available("avx2_pack_4bit_bytes_matches_generic") {
         return;
     }
     let mut state = 0x1976_0321_dcab_8e55_u64;
@@ -352,6 +454,24 @@ fn avx2_pack_4bit_bytes_matches_generic() {
             assert_eq!(generic, avx2, "dim={dim} count={count}");
         }
     }
+
+    let mixed = nonfinite_subnormal_f16_fixture();
+    let dim = mixed.len();
+    let mut bytes = Vec::with_capacity(dim * 2);
+    for value in &mixed {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    let generic = pack_f16_le_bytes_to_4bit_generic(&bytes, dim);
+    // SAFETY: avx2+f16c verified present above.
+    #[allow(unsafe_code)]
+    let avx2 = unsafe { pack_f16_le_bytes_to_4bit_avx2(&bytes, dim) };
+    assert_eq!(
+        generic, avx2,
+        "non-finite/subnormal byte 4-bit SIMD tail parity"
+    );
+    assert_eq!(generic[1], 0, "NaN and +Inf nibbles must be zero");
+    assert_eq!(generic[2], 0, "-Inf and subnormal nibbles must be zero");
+    assert_eq!(generic[4], 0x70, "finite f16::MAX must still set the scale");
 }
 
 /// The runtime F16C f32→f16 encoder must be bit-identical to
@@ -360,7 +480,7 @@ fn avx2_pack_4bit_bytes_matches_generic() {
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn avx2_f16encode_matches_generic() {
-    if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c")) {
+    if !avx2_f16c_available("avx2_f16encode_matches_generic") {
         return;
     }
     let mut state = 0x6e3a_91c5_f072_8d4b_u64;

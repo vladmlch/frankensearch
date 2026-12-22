@@ -7,6 +7,16 @@ use super::super::*;
 use super::make_normalized_vec;
 
 #[test]
+fn query_quantizers_zero_non_finite_without_scale_poisoning() {
+    let query = [1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5];
+    let int8 = super::super::constructors::quantize_i8_query(&query);
+    assert_eq!(int8, vec![127, 0, 0, 0, 64]);
+
+    let packed = super::super::constructors::pack_4bit_query(&query);
+    assert_eq!(packed, vec![0x07, 0x00, 0x04]);
+}
+
+#[test]
 fn search_top_k_correctness() {
     let dim = 16;
     let n = 50;

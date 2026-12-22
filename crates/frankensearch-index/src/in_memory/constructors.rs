@@ -48,17 +48,28 @@ pub(super) fn quantize_i8_slab(vectors_f16: &[f16]) -> Vec<i8> {
 }
 
 /// Quantize an f32 query to int8 using its own max-abs scale (the scale is a
-/// per-query constant and does not affect ranking).
+/// per-query constant and does not affect ranking). As in the slab kernels,
+/// non-finite components neither participate in `max_abs` nor clamp to an
+/// extreme; they quantize to exact zero.
 #[allow(clippy::cast_possible_truncation)] // round()+clamp() bounds the f32->i8 cast
 pub(super) fn quantize_i8_query(query: &[f32]) -> Vec<i8> {
-    let max_abs = query.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+    let max_abs = query
+        .iter()
+        .map(|x| if x.is_finite() { x.abs() } else { 0.0 })
+        .fold(0.0_f32, f32::max);
     if max_abs <= 0.0 {
         return vec![0_i8; query.len()];
     }
     let scale = 127.0 / max_abs;
     query
         .iter()
-        .map(|&x| (x * scale).round().clamp(-127.0, 127.0) as i8)
+        .map(|&x| {
+            if x.is_finite() {
+                (x * scale).round().clamp(-127.0, 127.0) as i8
+            } else {
+                0
+            }
+        })
         .collect()
 }
 
@@ -66,15 +77,23 @@ pub(super) fn quantize_i8_query(query: &[f32]) -> Vec<i8> {
 /// complement in the low 4 bits) given a scale.
 #[allow(clippy::cast_possible_truncation)] // round()+clamp() bounds the cast
 fn nibble_of(value: f32, scale: f32) -> u8 {
-    let q = (value * scale).round().clamp(-7.0, 7.0) as i8;
-    q.cast_unsigned() & 0x0F
+    if value.is_finite() {
+        let q = (value * scale).round().clamp(-7.0, 7.0) as i8;
+        q.cast_unsigned() & 0x0F
+    } else {
+        0
+    }
 }
 
 /// Pack an f32 query into signed 4-bit nibbles, 2 dims/byte (low = even dim, high =
 /// odd dim), using the query's own max-abs scale (a per-query constant that does not
 /// change the dot ranking). Matches `pack_4bit_slab`'s layout for `dot_packed_4bit`.
+/// Non-finite components use the same zero-conversion contract as the slab kernels.
 pub(super) fn pack_4bit_query(query: &[f32]) -> Vec<u8> {
-    let max_abs = query.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+    let max_abs = query
+        .iter()
+        .map(|x| if x.is_finite() { x.abs() } else { 0.0 })
+        .fold(0.0_f32, f32::max);
     let scale = if max_abs > 1e-9 { 7.0 / max_abs } else { 0.0 };
     let mut packed = vec![0_u8; query.len().div_ceil(2)];
     for (d, &x) in query.iter().enumerate() {

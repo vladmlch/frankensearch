@@ -3,11 +3,12 @@ use std::collections::BinaryHeap;
 use frankensearch_core::{SearchError, SearchResult, VectorHit};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
-use crate::simd::dot_i8x4_i8;
+use crate::simd::{
+    dot_i8x4_i8, pack_f16_le_bytes_to_4bit_with_max_abs, quantize_f16_le_bytes_to_i8_with_max_abs,
+};
 use crate::{
     PreparedQuery4bit, Quantization, VectorIndex, dot_4bit_prepared, dot_i8_i8, dot_i8_i8_maddubs,
-    dot_product_f16_bytes_f32, maddubs_query_bias, pack_f16_le_bytes_to_4bit, prepare_4bit_query,
-    quantize_f16_le_bytes_to_i8,
+    dot_product_f16_bytes_f32, maddubs_query_bias, prepare_4bit_query,
 };
 
 use super::{
@@ -371,16 +372,57 @@ impl VectorIndex {
         heap
     }
 
+    /// Maximum finite magnitude across live (non-tombstoned) rows in the
+    /// contiguous F16 byte region. Tombstoned rows retain their physical bytes
+    /// in the FSVI image, but they are not part of the searchable corpus and
+    /// therefore must not compress the quantization range of live vectors.
+    /// Non-finite elements never participate in the scale.
+    fn live_f16_max_abs(&self, vectors: &[u8], count: usize, dim: usize) -> f32 {
+        let row_bytes = dim * 2;
+        let mut flags_offset = self.records_offset + 14;
+        let mut max_abs = 0.0_f32;
+        for row in 0..count {
+            let flags = u16::from_le_bytes([self.data[flags_offset], self.data[flags_offset + 1]]);
+            if (flags & 0x0001) == 0 {
+                let row_start = row * row_bytes;
+                for chunk in vectors[row_start..row_start + row_bytes].as_chunks::<2>().0 {
+                    let value = half::f16::from_le_bytes(*chunk).to_f32();
+                    if value.is_finite() {
+                        max_abs = max_abs.max(value.abs());
+                    }
+                }
+            }
+            flags_offset += 16;
+        }
+        max_abs
+    }
+
+    /// Whether the physical record row is tombstoned, using the same flags
+    /// layout as the scan loops above.
+    fn physical_row_is_tombstoned(&self, row: usize) -> bool {
+        let flags_offset = self.records_offset + row * 16 + 14;
+        let flags = u16::from_le_bytes([self.data[flags_offset], self.data[flags_offset + 1]]);
+        (flags & 0x0001) != 0
+    }
+
     /// Lazily build (once) the int8 quantization of the contiguous F16 main-vector
     /// region. Only called after the F16/no-WAL gate in `search_top_k_int8_two_pass`.
+    /// The scale is derived only from finite values in live rows; tombstoned rows
+    /// retain their physical positions in the slab but are zeroed.
     fn int8_slab(&self) -> &[i8] {
         self.vectors_i8.get_or_init(|| {
             let count = self.record_count();
             let dim = self.dimension();
             let byte_len = count * dim * 2;
-            quantize_f16_le_bytes_to_i8(
-                &self.data[self.vectors_offset..self.vectors_offset + byte_len],
-            )
+            let vectors = &self.data[self.vectors_offset..self.vectors_offset + byte_len];
+            let max_abs = self.live_f16_max_abs(vectors, count, dim);
+            let mut slab = quantize_f16_le_bytes_to_i8_with_max_abs(vectors, max_abs);
+            for row in 0..count {
+                if self.physical_row_is_tombstoned(row) {
+                    slab[row * dim..(row + 1) * dim].fill(0);
+                }
+            }
+            slab
         })
     }
 
@@ -511,16 +553,23 @@ impl VectorIndex {
     }
 
     /// Lazily build (once) the packed signed-4-bit quantization of the contiguous
-    /// F16 main-vector region. Only called after the F16/no-WAL gate.
+    /// F16 main-vector region. Only called after the F16/no-WAL gate. Uses the
+    /// same live-row scale and zeroed-tombstone contract as [`Self::int8_slab`].
     fn nibbles_slab(&self) -> &[u8] {
         self.vectors_nibbles.get_or_init(|| {
             let count = self.record_count();
             let dim = self.dimension();
             let byte_len = count * dim * 2;
-            pack_f16_le_bytes_to_4bit(
-                &self.data[self.vectors_offset..self.vectors_offset + byte_len],
-                dim,
-            )
+            let bytes_per_vector = dim.div_ceil(2);
+            let vectors = &self.data[self.vectors_offset..self.vectors_offset + byte_len];
+            let max_abs = self.live_f16_max_abs(vectors, count, dim);
+            let mut slab = pack_f16_le_bytes_to_4bit_with_max_abs(vectors, dim, max_abs);
+            for row in 0..count {
+                if self.physical_row_is_tombstoned(row) {
+                    slab[row * bytes_per_vector..(row + 1) * bytes_per_vector].fill(0);
+                }
+            }
+            slab
         })
     }
 }

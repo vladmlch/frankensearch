@@ -1,10 +1,33 @@
 use half::f16;
-use wide::f32x8;
 
 use super::widen8_f16_bytes;
 
+/// Finite magnitudes participate in corpus scaling; NaN and infinities contribute
+/// exactly zero so they can never poison `max_abs`.
+#[inline(always)]
+fn finite_abs_or_zero(value: f32) -> f32 {
+    if value.is_finite() { value.abs() } else { 0.0 }
+}
+
+/// The single scalar/SIMD int8 conversion contract: non-finite inputs quantize
+/// to zero, finite inputs round half-away and saturate to `[-127, 127]`.
+#[inline(always)]
+fn quantize_i8_element(value: f32, scale: f32) -> i8 {
+    if value.is_finite() {
+        #[allow(clippy::cast_possible_truncation)]
+        let q = (value * scale).round().clamp(-127.0, 127.0) as i8;
+        q
+    } else {
+        0
+    }
+}
+
 /// Quantize an f16 slab to int8 with one corpus-wide max-abs scale (the lazy int8
 /// ADC slab build).
+///
+/// Non-finite elements (`NaN`, `+Inf`, `-Inf`) never participate in `max_abs`
+/// and always quantize to exactly `0`. The portable scalar and AVX2+F16C kernels
+/// implement this same contract bit-for-bit.
 ///
 /// Runtime-dispatches to an AVX2+F16C kernel when available: the
 /// build is **decode-bound** (`f16::to_f32` is software, run twice — once for
@@ -29,6 +52,7 @@ pub fn quantize_f16_slab_to_i8(vectors_f16: &[f16]) -> Vec<i8> {
 /// This is the mmap-backed twin of [`quantize_f16_slab_to_i8`]: FSVI stores f16
 /// vectors as little-endian bytes, so the file-backed int8 two-pass path can use
 /// the same AVX2+F16C quantization pipeline without first materializing a `Vec<f16>`.
+/// It inherits the twin's non-finite-zero scale/conversion contract exactly.
 #[must_use]
 pub fn quantize_f16_le_bytes_to_i8(bytes: &[u8]) -> Vec<i8> {
     #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
@@ -41,6 +65,22 @@ pub fn quantize_f16_le_bytes_to_i8(bytes: &[u8]) -> Vec<i8> {
         }
     }
     quantize_f16_le_bytes_to_i8_generic(bytes)
+}
+
+/// Quantize a byte slab with an externally derived finite corpus scale. This is
+/// crate-private because callers must guarantee that `max_abs` is the intended
+/// live-row maximum; public quantization derives the maximum from the slab itself.
+pub fn quantize_f16_le_bytes_to_i8_with_max_abs(bytes: &[u8], max_abs: f32) -> Vec<i8> {
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c") {
+            // SAFETY: avx2 + f16c verified present by the runtime check above; on
+            // little-endian x86, FSVI little-endian bytes are valid F16C inputs.
+            #[allow(unsafe_code)]
+            return unsafe { quantize_f16_le_bytes_to_i8_avx2_impl(bytes, Some(max_abs)) };
+        }
+    }
+    quantize_f16_le_bytes_to_i8_generic_impl(bytes, Some(max_abs))
 }
 
 /// Hand-written AVX2+F16C int8 slab quantizer. Bit-identical to the scalar kernel:
@@ -58,11 +98,11 @@ pub fn quantize_f16_le_bytes_to_i8(bytes: &[u8]) -> Vec<i8> {
 #[must_use]
 pub(super) unsafe fn quantize_f16_slab_to_i8_avx2(vectors_f16: &[f16]) -> Vec<i8> {
     use core::arch::x86_64::{
-        _MM_FROUND_NO_EXC, _MM_FROUND_TO_ZERO, _mm_cvtsi128_si32, _mm_loadu_si128, _mm256_add_ps,
-        _mm256_and_ps, _mm256_castsi256_si128, _mm256_cvtph_ps, _mm256_cvttps_epi32,
-        _mm256_extracti128_si256, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_or_ps,
-        _mm256_round_ps, _mm256_set_epi64x, _mm256_set1_ps, _mm256_setzero_ps, _mm256_shuffle_epi8,
-        _mm256_storeu_ps,
+        _CMP_LT_OQ, _CMP_ORD_Q, _MM_FROUND_NO_EXC, _MM_FROUND_TO_ZERO, _mm_cvtsi128_si32,
+        _mm_loadu_si128, _mm256_add_ps, _mm256_and_ps, _mm256_castsi256_si128, _mm256_cmp_ps,
+        _mm256_cvtph_ps, _mm256_cvttps_epi32, _mm256_extracti128_si256, _mm256_max_ps,
+        _mm256_min_ps, _mm256_mul_ps, _mm256_or_ps, _mm256_round_ps, _mm256_set_epi64x,
+        _mm256_set1_ps, _mm256_setzero_ps, _mm256_shuffle_epi8, _mm256_storeu_ps,
     };
     let n = vectors_f16.len();
     let chunks = n / 8;
@@ -76,10 +116,19 @@ pub(super) unsafe fn quantize_f16_slab_to_i8_avx2(vectors_f16: &[f16]) -> Vec<i8
     // SAFETY: avx2+f16c by contract; loads are `c < chunks`-bounded.
     unsafe {
         let abs_mask = _mm256_set1_ps(f32::from_bits(0x7fff_ffff));
+        let inf = _mm256_set1_ps(f32::INFINITY);
         let mut vmax = _mm256_setzero_ps();
         for c in 0..chunks {
             let x = _mm256_cvtph_ps(_mm_loadu_si128(bytes.as_ptr().add(c * 16).cast()));
-            vmax = _mm256_max_ps(vmax, _mm256_and_ps(x, abs_mask));
+            let abs_x = _mm256_and_ps(x, abs_mask);
+            // `_CMP_ORD_Q` rejects NaN; the ordered `< inf` comparison rejects
+            // both NaN and infinities. Their conjunction is exactly the finite
+            // lane mask, so non-finite magnitudes contribute zero to `max_abs`.
+            let finite_mask = _mm256_and_ps(
+                _mm256_cmp_ps::<_CMP_ORD_Q>(x, x),
+                _mm256_cmp_ps::<_CMP_LT_OQ>(abs_x, inf),
+            );
+            vmax = _mm256_max_ps(vmax, _mm256_and_ps(abs_x, finite_mask));
         }
         let mut arr = [0.0_f32; 8];
         _mm256_storeu_ps(arr.as_mut_ptr(), vmax);
@@ -88,7 +137,7 @@ pub(super) unsafe fn quantize_f16_slab_to_i8_avx2(vectors_f16: &[f16]) -> Vec<i8
         }
     }
     for &x in &vectors_f16[chunks * 8..] {
-        max_abs = max_abs.max(x.to_f32().abs());
+        max_abs = max_abs.max(finite_abs_or_zero(x.to_f32()));
     }
     if max_abs <= 0.0 {
         return vec![0_i8; n];
@@ -104,6 +153,8 @@ pub(super) unsafe fn quantize_f16_slab_to_i8_avx2(vectors_f16: &[f16]) -> Vec<i8
         let vmaxc = _mm256_set1_ps(127.0);
         let vminc = _mm256_set1_ps(-127.0);
         let vsign = _mm256_set1_ps(-0.0);
+        let abs_mask = _mm256_set1_ps(f32::from_bits(0x7fff_ffff));
+        let inf = _mm256_set1_ps(f32::INFINITY);
         // Select the low byte from each i32 lane. `vpshufb` operates within
         // 128-bit lanes, so the two four-byte halves are joined as one u64.
         let zero_bytes = i64::from_le_bytes([0x80; 8]);
@@ -111,7 +162,12 @@ pub(super) unsafe fn quantize_f16_slab_to_i8_avx2(vectors_f16: &[f16]) -> Vec<i8
         let lane_byte_mask = _mm256_set_epi64x(zero_bytes, lane_select, zero_bytes, lane_select);
         for c in 0..chunks {
             let x = _mm256_cvtph_ps(_mm_loadu_si128(bytes.as_ptr().add(c * 16).cast()));
-            let v = _mm256_mul_ps(x, vscale);
+            let finite_mask = _mm256_and_ps(
+                _mm256_cmp_ps::<_CMP_ORD_Q>(x, x),
+                _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_and_ps(x, abs_mask), inf),
+            );
+            let finite_x = _mm256_and_ps(x, finite_mask);
+            let v = _mm256_mul_ps(finite_x, vscale);
             // copysign(0.5, v): OR the 0.5 magnitude with v's sign bit.
             let half_signed = _mm256_or_ps(vhalf, _mm256_and_ps(v, vsign));
             let rounded = _mm256_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(
@@ -135,8 +191,7 @@ pub(super) unsafe fn quantize_f16_slab_to_i8_avx2(vectors_f16: &[f16]) -> Vec<i8
         out.set_len(chunks * 8);
     }
     for &x in &vectors_f16[chunks * 8..] {
-        #[allow(clippy::cast_possible_truncation)]
-        out.push((x.to_f32() * scale).round().clamp(-127.0, 127.0) as i8);
+        out.push(quantize_i8_element(x.to_f32(), scale));
     }
     out
 }
@@ -156,41 +211,51 @@ pub(super) unsafe fn quantize_f16_slab_to_i8_avx2(vectors_f16: &[f16]) -> Vec<i8
     unsafe_code
 )]
 #[must_use]
-pub(super) unsafe fn quantize_f16_le_bytes_to_i8_avx2(bytes: &[u8]) -> Vec<i8> {
+unsafe fn quantize_f16_le_bytes_to_i8_avx2_impl(
+    bytes: &[u8],
+    max_abs_override: Option<f32>,
+) -> Vec<i8> {
     use core::arch::x86_64::{
-        _MM_FROUND_NO_EXC, _MM_FROUND_TO_ZERO, _mm_cvtsi128_si32, _mm_loadu_si128, _mm256_add_ps,
-        _mm256_and_ps, _mm256_castsi256_si128, _mm256_cvtph_ps, _mm256_cvttps_epi32,
-        _mm256_extracti128_si256, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_or_ps,
-        _mm256_round_ps, _mm256_set_epi64x, _mm256_set1_ps, _mm256_setzero_ps, _mm256_shuffle_epi8,
-        _mm256_storeu_ps,
+        _CMP_LT_OQ, _CMP_ORD_Q, _MM_FROUND_NO_EXC, _MM_FROUND_TO_ZERO, _mm_cvtsi128_si32,
+        _mm_loadu_si128, _mm256_add_ps, _mm256_and_ps, _mm256_castsi256_si128, _mm256_cmp_ps,
+        _mm256_cvtph_ps, _mm256_cvttps_epi32, _mm256_extracti128_si256, _mm256_max_ps,
+        _mm256_min_ps, _mm256_mul_ps, _mm256_or_ps, _mm256_round_ps, _mm256_set_epi64x,
+        _mm256_set1_ps, _mm256_setzero_ps, _mm256_shuffle_epi8, _mm256_storeu_ps,
     };
     let n = bytes.len() / 2;
     let chunks = n / 8;
 
-    let mut max_abs = 0.0_f32;
-    // SAFETY: avx2+f16c by contract; loads are `c < chunks`-bounded.
-    unsafe {
-        let abs_mask = _mm256_set1_ps(f32::from_bits(0x7fff_ffff));
-        let mut vmax = _mm256_setzero_ps();
-        for c in 0..chunks {
-            let x = _mm256_cvtph_ps(_mm_loadu_si128(bytes.as_ptr().add(c * 16).cast()));
-            vmax = _mm256_max_ps(vmax, _mm256_and_ps(x, abs_mask));
+    let mut max_abs = max_abs_override.unwrap_or(0.0);
+    if max_abs_override.is_none() {
+        // SAFETY: avx2+f16c by contract; loads are `c < chunks`-bounded.
+        unsafe {
+            let abs_mask = _mm256_set1_ps(f32::from_bits(0x7fff_ffff));
+            let inf = _mm256_set1_ps(f32::INFINITY);
+            let mut vmax = _mm256_setzero_ps();
+            for c in 0..chunks {
+                let x = _mm256_cvtph_ps(_mm_loadu_si128(bytes.as_ptr().add(c * 16).cast()));
+                let abs_x = _mm256_and_ps(x, abs_mask);
+                let finite_mask = _mm256_and_ps(
+                    _mm256_cmp_ps::<_CMP_ORD_Q>(x, x),
+                    _mm256_cmp_ps::<_CMP_LT_OQ>(abs_x, inf),
+                );
+                vmax = _mm256_max_ps(vmax, _mm256_and_ps(abs_x, finite_mask));
+            }
+            let mut arr = [0.0_f32; 8];
+            _mm256_storeu_ps(arr.as_mut_ptr(), vmax);
+            for &v in &arr {
+                max_abs = max_abs.max(v);
+            }
         }
-        let mut arr = [0.0_f32; 8];
-        _mm256_storeu_ps(arr.as_mut_ptr(), vmax);
-        for &v in &arr {
-            max_abs = max_abs.max(v);
+        let mut tail = chunks * 16;
+        while tail + 2 <= bytes.len() {
+            let value =
+                finite_abs_or_zero(f16::from_le_bytes([bytes[tail], bytes[tail + 1]]).to_f32());
+            max_abs = max_abs.max(value);
+            tail += 2;
         }
     }
-    let mut tail = chunks * 16;
-    while tail + 2 <= bytes.len() {
-        let value = f16::from_le_bytes([bytes[tail], bytes[tail + 1]])
-            .to_f32()
-            .abs();
-        max_abs = max_abs.max(value);
-        tail += 2;
-    }
-    if max_abs <= 0.0 {
+    if !(max_abs.is_finite() && max_abs > 0.0) {
         return vec![0_i8; n];
     }
     let scale = 127.0 / max_abs;
@@ -203,6 +268,8 @@ pub(super) unsafe fn quantize_f16_le_bytes_to_i8_avx2(bytes: &[u8]) -> Vec<i8> {
         let vmaxc = _mm256_set1_ps(127.0);
         let vminc = _mm256_set1_ps(-127.0);
         let vsign = _mm256_set1_ps(-0.0);
+        let abs_mask = _mm256_set1_ps(f32::from_bits(0x7fff_ffff));
+        let inf = _mm256_set1_ps(f32::INFINITY);
         // Select the low byte from each i32 lane. `vpshufb` operates within
         // 128-bit lanes, so the two four-byte halves are joined as one u64.
         let zero_bytes = i64::from_le_bytes([0x80; 8]);
@@ -210,7 +277,12 @@ pub(super) unsafe fn quantize_f16_le_bytes_to_i8_avx2(bytes: &[u8]) -> Vec<i8> {
         let lane_byte_mask = _mm256_set_epi64x(zero_bytes, lane_select, zero_bytes, lane_select);
         for c in 0..chunks {
             let x = _mm256_cvtph_ps(_mm_loadu_si128(bytes.as_ptr().add(c * 16).cast()));
-            let v = _mm256_mul_ps(x, vscale);
+            let finite_mask = _mm256_and_ps(
+                _mm256_cmp_ps::<_CMP_ORD_Q>(x, x),
+                _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_and_ps(x, abs_mask), inf),
+            );
+            let finite_x = _mm256_and_ps(x, finite_mask);
+            let v = _mm256_mul_ps(finite_x, vscale);
             let half_signed = _mm256_or_ps(vhalf, _mm256_and_ps(v, vsign));
             let rounded = _mm256_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(
                 _mm256_add_ps(v, half_signed),
@@ -234,15 +306,22 @@ pub(super) unsafe fn quantize_f16_le_bytes_to_i8_avx2(bytes: &[u8]) -> Vec<i8> {
     }
     let mut tail = chunks * 16;
     while tail + 2 <= bytes.len() {
-        #[allow(clippy::cast_possible_truncation)]
-        out.push(
-            (f16::from_le_bytes([bytes[tail], bytes[tail + 1]]).to_f32() * scale)
-                .round()
-                .clamp(-127.0, 127.0) as i8,
-        );
+        out.push(quantize_i8_element(
+            f16::from_le_bytes([bytes[tail], bytes[tail + 1]]).to_f32(),
+            scale,
+        ));
         tail += 2;
     }
     out
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2,f16c")]
+#[allow(unsafe_code)]
+#[must_use]
+pub(super) unsafe fn quantize_f16_le_bytes_to_i8_avx2(bytes: &[u8]) -> Vec<i8> {
+    // SAFETY: inherited from this function's AVX2+F16C contract.
+    unsafe { quantize_f16_le_bytes_to_i8_avx2_impl(bytes, None) }
 }
 
 /// Portable scalar int8 slab quantizer — the AVX2+F16C-dispatch fallback. Exposed
@@ -252,7 +331,7 @@ pub(super) unsafe fn quantize_f16_le_bytes_to_i8_avx2(bytes: &[u8]) -> Vec<i8> {
 pub fn quantize_f16_slab_to_i8_generic(vectors_f16: &[f16]) -> Vec<i8> {
     let max_abs = vectors_f16
         .iter()
-        .map(|x| x.to_f32().abs())
+        .map(|x| finite_abs_or_zero(x.to_f32()))
         .fold(0.0_f32, f32::max);
     if max_abs <= 0.0 {
         return vec![0_i8; vectors_f16.len()];
@@ -260,11 +339,7 @@ pub fn quantize_f16_slab_to_i8_generic(vectors_f16: &[f16]) -> Vec<i8> {
     let scale = 127.0 / max_abs;
     vectors_f16
         .iter()
-        .map(|x| {
-            #[allow(clippy::cast_possible_truncation)]
-            let q = (x.to_f32() * scale).round().clamp(-127.0, 127.0) as i8;
-            q
-        })
+        .map(|x| quantize_i8_element(x.to_f32(), scale))
         .collect()
 }
 
@@ -273,12 +348,21 @@ pub fn quantize_f16_slab_to_i8_generic(vectors_f16: &[f16]) -> Vec<i8> {
 #[doc(hidden)]
 #[must_use]
 pub fn quantize_f16_le_bytes_to_i8_generic(bytes: &[u8]) -> Vec<i8> {
-    let mut max_abs = 0.0_f32;
-    for chunk in bytes.as_chunks::<2>().0 {
-        let value = f16::from_le_bytes(*chunk).to_f32().abs();
-        max_abs = max_abs.max(value);
+    quantize_f16_le_bytes_to_i8_generic_impl(bytes, None)
+}
+
+fn quantize_f16_le_bytes_to_i8_generic_impl(
+    bytes: &[u8],
+    max_abs_override: Option<f32>,
+) -> Vec<i8> {
+    let mut max_abs = max_abs_override.unwrap_or(0.0);
+    if max_abs_override.is_none() {
+        for chunk in bytes.as_chunks::<2>().0 {
+            let value = finite_abs_or_zero(f16::from_le_bytes(*chunk).to_f32());
+            max_abs = max_abs.max(value);
+        }
     }
-    if max_abs <= 0.0 {
+    if !(max_abs.is_finite() && max_abs > 0.0) {
         return vec![0_i8; bytes.len() / 2];
     }
     let scale = 127.0 / max_abs;
@@ -286,13 +370,7 @@ pub fn quantize_f16_le_bytes_to_i8_generic(bytes: &[u8]) -> Vec<i8> {
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|chunk| {
-            #[allow(clippy::cast_possible_truncation)]
-            let q = (f16::from_le_bytes(*chunk).to_f32() * scale)
-                .round()
-                .clamp(-127.0, 127.0) as i8;
-            q
-        })
+        .map(|chunk| quantize_i8_element(f16::from_le_bytes(*chunk).to_f32(), scale))
         .collect()
 }
 
@@ -300,9 +378,13 @@ pub fn quantize_f16_le_bytes_to_i8_generic(bytes: &[u8]) -> Vec<i8> {
 /// the low 4 bits) given a scale — the per-element op inside the 4-bit slab build.
 #[inline(always)]
 fn nibble_of_4bit(value: f32, scale: f32) -> u8 {
-    #[allow(clippy::cast_possible_truncation)]
-    let q = (value * scale).round().clamp(-7.0, 7.0) as i8;
-    q.cast_unsigned() & 0x0F
+    if value.is_finite() {
+        #[allow(clippy::cast_possible_truncation)]
+        let q = (value * scale).round().clamp(-7.0, 7.0) as i8;
+        q.cast_unsigned() & 0x0F
+    } else {
+        0
+    }
 }
 
 /// Pack a contiguous little-endian f16 byte slab into signed 4-bit nibbles with
@@ -311,6 +393,8 @@ fn nibble_of_4bit(value: f32, scale: f32) -> u8 {
 /// This is the mmap-backed twin of [`pack_f16_slab_to_4bit`]: FSVI stores f16
 /// vectors as little-endian bytes, so the file-backed 4-bit two-pass path can use
 /// the AVX2+F16C quantize-and-pack pipeline without materializing a `Vec<f16>`.
+/// Non-finite elements contribute zero to `max_abs` and pack as zero nibbles in
+/// both scalar and AVX2+F16C kernels.
 #[must_use]
 pub fn pack_f16_le_bytes_to_4bit(bytes: &[u8], dim: usize) -> Vec<u8> {
     #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
@@ -325,6 +409,24 @@ pub fn pack_f16_le_bytes_to_4bit(bytes: &[u8], dim: usize) -> Vec<u8> {
     pack_f16_le_bytes_to_4bit_generic(bytes, dim)
 }
 
+/// Pack a byte slab with an externally derived finite live-row corpus scale.
+/// Crate-private for the same reason as
+/// [`quantize_f16_le_bytes_to_i8_with_max_abs`].
+pub fn pack_f16_le_bytes_to_4bit_with_max_abs(bytes: &[u8], dim: usize, max_abs: f32) -> Vec<u8> {
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c") {
+            // SAFETY: avx2 + f16c verified present by the runtime check above; on
+            // little-endian x86, FSVI little-endian bytes are valid F16C inputs.
+            #[allow(unsafe_code)]
+            return unsafe {
+                pack_f16_le_bytes_to_4bit_avx2_impl::<true, false>(bytes, dim, Some(max_abs))
+            };
+        }
+    }
+    pack_f16_le_bytes_to_4bit_generic_impl(bytes, dim, Some(max_abs))
+}
+
 /// Exact pre-SIMD-compaction AVX2 packer retained for same-binary performance
 /// comparisons. Production callers should use [`pack_f16_le_bytes_to_4bit`].
 #[doc(hidden)]
@@ -335,7 +437,7 @@ pub fn pack_f16_le_bytes_to_4bit_scalar_pack(bytes: &[u8], dim: usize) -> Vec<u8
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c") {
             // SAFETY: avx2 + f16c verified present by the runtime check above.
             #[allow(unsafe_code)]
-            return unsafe { pack_f16_le_bytes_to_4bit_avx2_impl::<false, true>(bytes, dim) };
+            return unsafe { pack_f16_le_bytes_to_4bit_avx2_impl::<false, true>(bytes, dim, None) };
         }
     }
     pack_f16_le_bytes_to_4bit_generic(bytes, dim)
@@ -351,7 +453,7 @@ pub fn pack_f16_le_bytes_to_4bit_explicit_round(bytes: &[u8], dim: usize) -> Vec
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c") {
             // SAFETY: avx2 + f16c verified present by the runtime check above.
             #[allow(unsafe_code)]
-            return unsafe { pack_f16_le_bytes_to_4bit_avx2_impl::<true, true>(bytes, dim) };
+            return unsafe { pack_f16_le_bytes_to_4bit_avx2_impl::<true, true>(bytes, dim, None) };
         }
     }
     pack_f16_le_bytes_to_4bit_generic(bytes, dim)
@@ -363,6 +465,8 @@ pub fn pack_f16_le_bytes_to_4bit_explicit_round(bytes: &[u8], dim: usize) -> Vec
 /// This is the lazy
 /// 4-bit ADC slab build (the **wired-default** two-pass pass-1 storage). Like the
 /// int8 slab, it is decode-bound; runtime-dispatches to AVX2+F16C when available.
+/// Non-finite elements contribute zero to `max_abs` and pack as zero nibbles in
+/// both scalar and AVX2+F16C kernels.
 #[must_use]
 pub fn pack_f16_slab_to_4bit(vectors_f16: &[f16], dim: usize) -> Vec<u8> {
     #[cfg(target_arch = "x86_64")]
@@ -401,14 +505,16 @@ unsafe fn pack_f16_le_bytes_to_4bit_avx2_impl<
 >(
     bytes: &[u8],
     dim: usize,
+    max_abs_override: Option<f32>,
 ) -> Vec<u8> {
     use core::arch::x86_64::{
-        _MM_FROUND_NO_EXC, _MM_FROUND_TO_ZERO, _mm_cvtsi128_si32, _mm_loadu_si128, _mm256_add_ps,
-        _mm256_and_ps, _mm256_and_si256, _mm256_castsi256_si128, _mm256_cvtph_ps,
-        _mm256_cvttps_epi32, _mm256_extracti128_si256, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps,
-        _mm256_or_ps, _mm256_or_si256, _mm256_round_ps, _mm256_set_epi64x, _mm256_set1_epi8,
-        _mm256_set1_epi16, _mm256_set1_ps, _mm256_setzero_ps, _mm256_shuffle_epi8,
-        _mm256_srli_epi16, _mm256_storeu_ps, _mm256_storeu_si256,
+        _CMP_LT_OQ, _CMP_ORD_Q, _MM_FROUND_NO_EXC, _MM_FROUND_TO_ZERO, _mm_cvtsi128_si32,
+        _mm_loadu_si128, _mm256_add_ps, _mm256_and_ps, _mm256_and_si256, _mm256_castsi256_si128,
+        _mm256_cmp_ps, _mm256_cvtph_ps, _mm256_cvttps_epi32, _mm256_extracti128_si256,
+        _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_or_ps, _mm256_or_si256,
+        _mm256_round_ps, _mm256_set_epi64x, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_ps,
+        _mm256_setzero_ps, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_ps,
+        _mm256_storeu_si256,
     };
     if dim == 0 {
         return Vec::new();
@@ -416,31 +522,43 @@ unsafe fn pack_f16_le_bytes_to_4bit_avx2_impl<
     let n = bytes.len() / 2;
     let total_chunks = n / 8;
 
-    // Pass 1: corpus-wide max-abs (F16C decode + clear sign + vector max).
-    let mut max_abs = 0.0_f32;
-    // SAFETY: avx2+f16c by contract; loads are `c < total_chunks`-bounded.
-    unsafe {
-        let abs_mask = _mm256_set1_ps(f32::from_bits(0x7fff_ffff));
-        let mut vmax = _mm256_setzero_ps();
-        for c in 0..total_chunks {
-            let x = _mm256_cvtph_ps(_mm_loadu_si128(bytes.as_ptr().add(c * 16).cast()));
-            vmax = _mm256_max_ps(vmax, _mm256_and_ps(x, abs_mask));
+    // Pass 1: corpus-wide max-abs (F16C decode + clear sign + vector max),
+    // skipped when the file-backed caller already derived the live-row maximum.
+    let mut max_abs = max_abs_override.unwrap_or(0.0);
+    if max_abs_override.is_none() {
+        // SAFETY: avx2+f16c by contract; loads are `c < total_chunks`-bounded.
+        unsafe {
+            let abs_mask = _mm256_set1_ps(f32::from_bits(0x7fff_ffff));
+            let inf = _mm256_set1_ps(f32::INFINITY);
+            let mut vmax = _mm256_setzero_ps();
+            for c in 0..total_chunks {
+                let x = _mm256_cvtph_ps(_mm_loadu_si128(bytes.as_ptr().add(c * 16).cast()));
+                let abs_x = _mm256_and_ps(x, abs_mask);
+                let finite_mask = _mm256_and_ps(
+                    _mm256_cmp_ps::<_CMP_ORD_Q>(x, x),
+                    _mm256_cmp_ps::<_CMP_LT_OQ>(abs_x, inf),
+                );
+                vmax = _mm256_max_ps(vmax, _mm256_and_ps(abs_x, finite_mask));
+            }
+            let mut arr = [0.0_f32; 8];
+            _mm256_storeu_ps(arr.as_mut_ptr(), vmax);
+            for &v in &arr {
+                max_abs = max_abs.max(v);
+            }
         }
-        let mut arr = [0.0_f32; 8];
-        _mm256_storeu_ps(arr.as_mut_ptr(), vmax);
-        for &v in &arr {
-            max_abs = max_abs.max(v);
+        let mut tail = total_chunks * 16;
+        while tail + 2 <= bytes.len() {
+            let value =
+                finite_abs_or_zero(f16::from_le_bytes([bytes[tail], bytes[tail + 1]]).to_f32());
+            max_abs = max_abs.max(value);
+            tail += 2;
         }
     }
-    let mut tail = total_chunks * 16;
-    while tail + 2 <= bytes.len() {
-        let value = f16::from_le_bytes([bytes[tail], bytes[tail + 1]])
-            .to_f32()
-            .abs();
-        max_abs = max_abs.max(value);
-        tail += 2;
-    }
-    let scale = if max_abs > 1e-9 { 7.0 / max_abs } else { 0.0 };
+    let scale = if max_abs.is_finite() && max_abs > 1e-9 {
+        7.0 / max_abs
+    } else {
+        0.0
+    };
 
     // Pass 2: per-vector quantize → pack 2 dims/byte.
     let count = n / dim;
@@ -453,6 +571,8 @@ unsafe fn pack_f16_le_bytes_to_4bit_avx2_impl<
         let vmaxc = _mm256_set1_ps(7.0);
         let vminc = _mm256_set1_ps(-7.0);
         let vsign = _mm256_set1_ps(-0.0);
+        let abs_mask = _mm256_set1_ps(f32::from_bits(0x7fff_ffff));
+        let inf = _mm256_set1_ps(f32::INFINITY);
         // Each 128-bit lane selects the low byte from four i32 quantized lanes,
         // then compacts the two nibble-pair bytes from offsets 0 and 2.
         let zero_bytes = i64::from_le_bytes([0x80; 8]);
@@ -469,7 +589,12 @@ unsafe fn pack_f16_le_bytes_to_4bit_avx2_impl<
             let mut d = 0;
             while d + 8 <= dim {
                 let x = _mm256_cvtph_ps(_mm_loadu_si128(bytes.as_ptr().add((base + d) * 2).cast()));
-                let vv = _mm256_mul_ps(x, vscale);
+                let finite_mask = _mm256_and_ps(
+                    _mm256_cmp_ps::<_CMP_ORD_Q>(x, x),
+                    _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_and_ps(x, abs_mask), inf),
+                );
+                let finite_x = _mm256_and_ps(x, finite_mask);
+                let vv = _mm256_mul_ps(finite_x, vscale);
                 let half_signed = _mm256_or_ps(vhalf, _mm256_and_ps(vv, vsign));
                 let biased = _mm256_add_ps(vv, half_signed);
                 let clamp_input = if EXPLICIT_ROUND {
@@ -535,7 +660,7 @@ unsafe fn pack_f16_le_bytes_to_4bit_avx2_impl<
 #[must_use]
 pub(super) unsafe fn pack_f16_le_bytes_to_4bit_avx2(bytes: &[u8], dim: usize) -> Vec<u8> {
     // SAFETY: inherited from this function's AVX2+F16C contract.
-    unsafe { pack_f16_le_bytes_to_4bit_avx2_impl::<true, false>(bytes, dim) }
+    unsafe { pack_f16_le_bytes_to_4bit_avx2_impl::<true, false>(bytes, dim, None) }
 }
 
 /// AVX2+F16C f16-slice adapter for [`pack_f16_slab_to_4bit`].
@@ -561,24 +686,39 @@ pub(super) unsafe fn pack_f16_slab_to_4bit_avx2(vectors_f16: &[f16], dim: usize)
 #[doc(hidden)]
 #[must_use]
 pub fn pack_f16_le_bytes_to_4bit_generic(bytes: &[u8], dim: usize) -> Vec<u8> {
+    pack_f16_le_bytes_to_4bit_generic_impl(bytes, dim, None)
+}
+
+fn pack_f16_le_bytes_to_4bit_generic_impl(
+    bytes: &[u8],
+    dim: usize,
+    max_abs_override: Option<f32>,
+) -> Vec<u8> {
     if dim == 0 {
         return Vec::new();
     }
     let n = bytes.len();
-    let mut maxv = f32x8::splat(0.0);
-    let mut i = 0;
-    while i + 16 <= n {
-        let values = widen8_f16_bytes(bytes[i..i + 16].try_into().expect("16 bytes"));
-        maxv = maxv.max(values.abs());
-        i += 16;
+    let mut max_abs = max_abs_override.unwrap_or(0.0);
+    if max_abs_override.is_none() {
+        let mut i = 0;
+        while i + 16 <= n {
+            let values = widen8_f16_bytes(bytes[i..i + 16].try_into().expect("16 bytes"));
+            for value in values.to_array() {
+                max_abs = max_abs.max(finite_abs_or_zero(value));
+            }
+            i += 16;
+        }
+        while i + 2 <= n {
+            let value = finite_abs_or_zero(f16::from_le_bytes([bytes[i], bytes[i + 1]]).to_f32());
+            max_abs = max_abs.max(value);
+            i += 2;
+        }
     }
-    let mut max_abs = maxv.to_array().into_iter().fold(0.0_f32, f32::max);
-    while i + 2 <= n {
-        let value = f16::from_le_bytes([bytes[i], bytes[i + 1]]).to_f32().abs();
-        max_abs = max_abs.max(value);
-        i += 2;
-    }
-    let scale = if max_abs > 1e-9 { 7.0 / max_abs } else { 0.0 };
+    let scale = if max_abs.is_finite() && max_abs > 1e-9 {
+        7.0 / max_abs
+    } else {
+        0.0
+    };
     let count = bytes.len() / (dim * 2);
     let bytes_per_vector = dim.div_ceil(2);
     let mut slab = vec![0_u8; count * bytes_per_vector];
@@ -625,7 +765,7 @@ pub fn pack_f16_slab_to_4bit_generic(vectors_f16: &[f16], dim: usize) -> Vec<u8>
     }
     let max_abs = vectors_f16
         .iter()
-        .map(|x| x.to_f32().abs())
+        .map(|x| finite_abs_or_zero(x.to_f32()))
         .fold(0.0_f32, f32::max);
     let scale = if max_abs > 1e-9 { 7.0 / max_abs } else { 0.0 };
     let count = vectors_f16.len() / dim;
