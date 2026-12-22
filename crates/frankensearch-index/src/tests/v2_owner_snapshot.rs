@@ -1091,17 +1091,25 @@ mod darwin_noatime_acceptance {
         i64::from(stat.f_flags)
     }
 
-    fn seeded_timestamp() -> SystemTime {
-        UNIX_EPOCH + Duration::new(SEEDED_ATIME_SECONDS, SEEDED_ATIME_NANOSECONDS)
-    }
-
     fn seed_access_time(path: &Path) {
-        let file = OpenOptions::new()
-            .write(true)
-            .open(path)
-            .expect("open fixture to seed access time");
-        file.set_times(fs::FileTimes::new().set_accessed(seeded_timestamp()))
-            .expect("seed fixture access time");
+        let seeded = rustix::fs::Timespec {
+            tv_sec: i64::try_from(SEEDED_ATIME_SECONDS).expect("seeded seconds fit i64"),
+            tv_nsec: i64::from(SEEDED_ATIME_NANOSECONDS),
+        };
+        let timestamps = rustix::fs::Timestamps {
+            last_access: seeded,
+            last_modification: rustix::fs::Timespec {
+                tv_sec: 0,
+                tv_nsec: rustix::fs::UTIME_OMIT,
+            },
+        };
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            path,
+            &timestamps,
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .expect("seed fixture access time");
     }
 
     fn assert_seeded_access_time(path: &Path, context: &str) {
