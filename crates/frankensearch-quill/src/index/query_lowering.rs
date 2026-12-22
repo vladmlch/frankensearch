@@ -939,12 +939,12 @@ pub(super) fn lower_boolean<'a>(
 /// Detect the two-arm exact-or-glob Boolean that cass's grammar lowers
 /// every non-CJK exact and prefix literal into (see `lower_term_part` in
 /// `query.rs`): an explicit `Or` of one `Should(Term)` and one
-/// `Should(Glob)` over exactly one field, where that field is one of the
-/// Term arm's fields and the glob's pattern is the Term's own text plus a
+/// `Should(Glob)` over fields covered by the
+/// Term arm and the glob's pattern is the Term's own text plus a
 /// single trailing star. Returns the glob child's id.
 ///
 /// Only for that shape — where the exact Term arm is guaranteed to walk the
-/// same token over the glob's one field, whatever schema number that field
+/// same token over the glob's fields, whatever schema number that field
 /// carries (the CASS schema's `content` is field 7, the engine default
 /// schema's is 1, so the check is by set membership, never by a hardcoded
 /// field constant) — may the glob arm drop its own literal term from the
@@ -959,7 +959,7 @@ pub(super) fn lower_boolean<'a>(
 ///
 /// A shape this detector does not recognize — wrong operator, wrong
 /// occurrence, clause order swapped, a Term arm that skips the glob's
-/// field, a multi-field glob, a pattern with interior stars — returns
+/// field, a glob with any uncovered field, a pattern with interior stars — returns
 /// `None` and the glob child lowers through the plain path with its
 /// literal intact, so the drop can never fire without its exact-arm
 /// guarantee.
@@ -968,7 +968,7 @@ pub(super) fn two_arm_variants_glob(
     query: &Query,
     operator: Option<BooleanOperator>,
 ) -> Option<QueryNodeId> {
-    if clauses.len() != 2
+    if clauses.len() < 2
         || operator != Some(BooleanOperator::Or)
         || clauses.iter().any(|clause| clause.occur != Occur::Should)
     {
@@ -980,7 +980,11 @@ pub(super) fn two_arm_variants_glob(
     let QueryNode::Glob { field_ids, pattern } = query.node(clauses[1].query) else {
         return None;
     };
-    if field_ids.len() != 1 || !fields.iter().any(|field| field.field_id == field_ids[0]) {
+    if field_ids.is_empty()
+        || !field_ids
+            .iter()
+            .all(|field_id| fields.iter().any(|field| field.field_id == *field_id))
+    {
         return None;
     }
     (trailing_star_prefix(pattern.as_bytes()) == Some(text.as_bytes())).then_some(clauses[1].query)
@@ -1007,7 +1011,7 @@ fn lower_query_with_mode<'a>(
             topdocs_root: bool,
         },
         /// Visit a Glob child whose own literal term an accompanying exact
-        /// Term arm already walks over the glob's one field — the two-arm
+        /// Term arm already walks over the glob's fields — the two-arm
         /// shape cass's grammar lowers every non-CJK exact and prefix
         /// literal into (see [`two_arm_variants_glob`]). The glob arm may
         /// then drop that literal from its expansion.

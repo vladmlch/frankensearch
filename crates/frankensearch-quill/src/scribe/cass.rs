@@ -129,25 +129,35 @@ pub fn is_cass_cjk(ch: char) -> bool {
     )
 }
 
-fn cass_ascii_token_end(text: &str, mut cursor: usize) -> usize {
+/// Whether `ch` is a Unicode word character outside the CJK ranges.
+///
+/// This is the Unicode extension of the incumbent ASCII word class. Keeping
+/// CJK separate is required because CJK runs use bigram decomposition rather
+/// than whole-word tokens.
+#[inline]
+pub fn is_cass_word(ch: char) -> bool {
+    ch.is_alphanumeric() && !is_cass_cjk(ch)
+}
+
+fn cass_word_token_end(text: &str, mut cursor: usize) -> usize {
     let mut end = cursor;
-    let mut last_was_ascii_alphanumeric = false;
+    let mut last_was_word = false;
 
     while let Some((ch, next_cursor)) = tokenizer_next_char(text, cursor) {
-        if ch.is_ascii_alphanumeric() {
+        if is_cass_word(ch) {
             end = next_cursor;
             cursor = next_cursor;
-            last_was_ascii_alphanumeric = true;
+            last_was_word = true;
             continue;
         }
         if ch == '-'
-            && last_was_ascii_alphanumeric
+            && last_was_word
             && let Some((next_ch, _)) = tokenizer_next_char(text, next_cursor)
-            && next_ch.is_ascii_alphanumeric()
+            && is_cass_word(next_ch)
         {
             end = next_cursor;
             cursor = next_cursor;
-            last_was_ascii_alphanumeric = false;
+            last_was_word = false;
             continue;
         }
         break;
@@ -180,8 +190,9 @@ impl CassAnalyzer {
             return;
         }
         self.token.text.clear();
-        self.token.text.push_str(source);
-        self.token.text.make_ascii_lowercase();
+        self.token
+            .text
+            .extend(source.chars().flat_map(char::to_lowercase));
         self.token.position = position;
         self.token.offset_from = offset_from;
         self.token.offset_to = offset_to;
@@ -224,7 +235,7 @@ impl CassAnalyzer {
         }
     }
 
-    fn emit_ascii(
+    fn emit_word(
         &mut self,
         analyzer: AnalyzerKind,
         source: &str,
@@ -262,8 +273,8 @@ impl TokenAnalyzer for CassAnalyzer {
         let mut position = 0_u32;
 
         while let Some((ch, next_cursor)) = tokenizer_next_char(text, cursor) {
-            let (offset_to, is_cjk) = if ch.is_ascii_alphanumeric() {
-                (cass_ascii_token_end(text, cursor), false)
+            let (offset_to, is_cjk) = if is_cass_word(ch) {
+                (cass_word_token_end(text, cursor), false)
             } else if is_cass_cjk(ch) {
                 (cass_cjk_token_end(text, next_cursor), true)
             } else {
@@ -274,7 +285,7 @@ impl TokenAnalyzer for CassAnalyzer {
             if is_cjk {
                 self.emit_cjk(source, position, cursor, offset_to, sink);
             } else {
-                self.emit_ascii(analyzer, source, position, cursor, offset_to, sink);
+                self.emit_word(analyzer, source, position, cursor, offset_to, sink);
             }
             position = next_token_position(position);
             cursor = offset_to;

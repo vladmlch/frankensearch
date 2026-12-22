@@ -951,27 +951,65 @@ pub(super) fn lower_leaf_glob<'a>(
             pattern,
             expansion_limit,
         )?;
+        let mut exact_literal_terms = Vec::new();
         if exclude_exact_literal {
             // The accompanying exact arm (`two_arm_variants_glob` checked the
-            // two-arm shape before routing here) walks this same literal over
-            // the glob's one field, so every document the literal's posting
-            // list names is already matched by the Boolean `Or`'s Term arm.
-            // Dropping it skips the single largest posting decode of a
-            // common-term expansion; the arm's constant boost no longer
-            // lands on documents whose only globset membership was the
-            // literal itself, whose match and BM25 come from the Term arm
-            // unchanged. The expansion cap still fired on the unfiltered
-            // expansion inside `leaf_glob_terms`, so the typed
+            // two-arm shape before routing here) proves that this trailing
+            // glob is the parser-generated variant arm of an exact literal.
+            // Split that literal from mere extensions instead of giving both
+            // the same flat score: exact hits receive a dominant constant
+            // score while variants keep the arm's ordinary score (FS-013).
+            // The expansion cap still fired on the unfiltered expansion
+            // inside `leaf_glob_terms`, so the typed
             // `GlobExpansionLimitExceeded` contract is untouched.
             if let Some(literal) = trailing_star_prefix(pattern) {
-                terms.retain(|term| term.as_slice() != literal);
+                let mut variants = Vec::new();
+                for term in terms {
+                    if term.as_slice() == literal {
+                        exact_literal_terms.push(term);
+                    } else {
+                        variants.push(term);
+                    }
+                }
+                terms = variants;
             }
         }
-        let (docids, segment_num_docs) =
-            collect_leaf_glob_docids(checkpoint, leaf, schema, field_ord, &terms)?;
-        let field_scorer =
-            ReferenceScorer::constant_score_from_docids(docids, segment_num_docs, boost)
-                .map_err(QuillIndexError::from)?;
+        let mut field_clauses = Vec::new();
+        if !terms.is_empty() {
+            let (docids, segment_num_docs) =
+                collect_leaf_glob_docids(checkpoint, leaf, schema, field_ord, &terms)?;
+            field_clauses.push(ScorerClause::should(
+                ReferenceScorer::constant_score_from_docids(docids, segment_num_docs, boost)
+                    .map_err(QuillIndexError::from)?,
+            ));
+        }
+        if !exact_literal_terms.is_empty() {
+            let (docids, segment_num_docs) = collect_leaf_glob_docids(
+                checkpoint,
+                leaf,
+                schema,
+                field_ord,
+                &exact_literal_terms,
+            )?;
+            // Two positional fields participate in the CASS glob. A factor
+            // above their combined ordinary flat contribution keeps exact
+            // membership dominant even when a variant appears in both fields.
+            field_clauses.push(ScorerClause::should(
+                ReferenceScorer::constant_score_from_docids(docids, segment_num_docs, boost * 4.0)
+                    .map_err(QuillIndexError::from)?,
+            ));
+        }
+        let field_scorer = if field_clauses.is_empty() {
+            ReferenceScorer::empty()
+        } else {
+            lower_boolean(
+                field_clauses,
+                mode,
+                false,
+                #[cfg(feature = "pruning-conformance")]
+                Some(checkpoint),
+            )?
+        };
         fields.push(ScorerClause::should(field_scorer));
     }
     lower_boolean(

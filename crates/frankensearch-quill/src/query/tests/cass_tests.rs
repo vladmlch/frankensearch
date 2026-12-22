@@ -317,9 +317,9 @@ fn cass_parser_matches_pinned_tantivy_fixture_trees() {
                                 "native parser glob prefix-arm pattern for {id}"
                             );
                             assert_eq!(
-                                field_ids.as_slice(),
-                                &[cass_parser().fields.content][..],
-                                "native parser glob prefix-arm field for {id}"
+                                field_ids,
+                                &cass_parser().fields.regex_fields(),
+                                "native parser glob prefix-arm fields for {id}"
                             );
                         }
                         (first, second) => {
@@ -411,12 +411,12 @@ fn cass_exact_and_prefix_terms_lower_to_two_or_arms() {
                 );
                 assert_eq!(
                     field_ids,
-                    &Vec::from([cass_parser().fields.content]),
-                    "the glob arm expands only the unwindowed content field"
+                    &cass_parser().fields.regex_fields(),
+                    "the glob arm expands the unwindowed content and title fields"
                 );
             }
             (first, second) => panic!(
-                "{raw} must lower to [term over searchable, content glob], got {first:?} + {second:?}"
+                "{raw} must lower to [term over searchable, content/title glob], got {first:?} + {second:?}"
             ),
         }
     }
@@ -572,14 +572,63 @@ fn assert_two_arm_exact_root(query: &Query, expected: &str) {
             );
             assert_eq!(
                 field_ids,
-                &Vec::from([cass_parser().fields.content]),
-                "the glob arm expands only the unwindowed content field"
+                &cass_parser().fields.regex_fields(),
+                "the glob arm expands the unwindowed content and title fields"
             );
         }
         (first, second) => panic!(
-            "{expected:?} must recover to [term over searchable, content glob], got \
+            "{expected:?} must recover to [term over searchable, content/title glob], got \
              {first:?} + {second:?}"
         ),
+    }
+}
+
+#[test]
+fn cass_exact_only_parse_removes_only_implicit_prefix_recall() {
+    let filters = CassQueryFilters::default();
+    for raw in ["server", "сервер"] {
+        let ordinary = cass_parser().parse(raw, &filters);
+        assert!(
+            matches!(ordinary.query.root(), QueryNode::Boolean { .. }),
+            "{raw:?} ordinarily keeps its implicit prefix arm"
+        );
+        let exact = cass_parser().parse_exact_only(raw, &filters);
+        let QueryNode::Term { fields, text } = exact.query.root() else {
+            panic!("{raw:?} exact-only retry must lower to one exact term");
+        };
+        assert_eq!(text, &raw.to_lowercase());
+        assert_eq!(
+            fields,
+            &cass_parser().fields.exact_text_fields(),
+            "{raw:?} exact-only retry must not search prefix edge-ngram fields"
+        );
+    }
+
+    let wildcard = cass_parser().parse_exact_only("serv*", &filters);
+    assert!(
+        matches!(wildcard.query.root(), QueryNode::Boolean { .. }),
+        "an explicit trailing wildcard keeps its two-arm expansion"
+    );
+}
+
+#[test]
+fn cass_exact_term_fallback_predicate_distinguishes_hidden_and_explicit_wildcards() {
+    for raw in [
+        "server",
+        "сервер",
+        "server AND \"quoted phrase\"",
+        "-server OR cache",
+    ] {
+        assert!(
+            cass_query_can_use_exact_term_fallback(raw),
+            "{raw:?} has a bare exact term"
+        );
+    }
+    for raw in ["serv*", "*server", "se*ver", "\"server\"", "搜索引擎", ""] {
+        assert!(
+            !cass_query_can_use_exact_term_fallback(raw),
+            "{raw:?} has no hidden exact-term prefix arm"
+        );
     }
 }
 

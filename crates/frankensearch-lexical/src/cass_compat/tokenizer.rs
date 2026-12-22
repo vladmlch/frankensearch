@@ -3,9 +3,9 @@ use tantivy::tokenizer::{TextAnalyzer, Token, TokenFilter, TokenStream, Tokenize
 
 /// Specialized tokenizer for cass lexical fields.
 ///
-/// This preserves the current regex tokenizer semantics for:
-/// - ASCII alphanumeric runs
-/// - hyphen-joined ASCII alphanumeric runs
+/// This preserves the tokenizer contract for:
+/// - Unicode alphanumeric runs outside the CJK ranges
+/// - hyphen-joined Unicode alphanumeric runs
 /// - contiguous runs in the exact CJK ranges covered by the old regex
 ///
 /// A dedicated scanner avoids the regex DFA hot path that dominates rebuild
@@ -22,7 +22,7 @@ pub(super) struct CassTokenStream<'a> {
 }
 
 #[inline]
-fn is_cass_tokenizer_cjk(c: char) -> bool {
+pub(super) fn is_cass_tokenizer_cjk(c: char) -> bool {
     matches!(
         c,
         '\u{4E00}'..='\u{9FFF}'
@@ -35,6 +35,12 @@ fn is_cass_tokenizer_cjk(c: char) -> bool {
             | '\u{F900}'..='\u{FAFF}'
             | '\u{20000}'..='\u{2A6DF}'
     )
+}
+
+/// Whether `c` belongs to a non-CJK Unicode word run.
+#[inline]
+pub(super) fn is_cass_tokenizer_word(c: char) -> bool {
+    c.is_alphanumeric() && !is_cass_tokenizer_cjk(c)
 }
 
 #[inline]
@@ -102,26 +108,26 @@ impl Tokenizer for CassTokenizer {
 }
 
 impl CassTokenStream<'_> {
-    fn scan_ascii_token(&self, mut cursor: usize) -> usize {
+    fn scan_word_token(&self, mut cursor: usize) -> usize {
         let mut end = cursor;
-        let mut last_was_ascii_alnum = false;
+        let mut last_was_word = false;
 
         while let Some((ch, next_cursor)) = next_char_from(self.text, cursor) {
-            if ch.is_ascii_alphanumeric() {
+            if is_cass_tokenizer_word(ch) {
                 end = next_cursor;
                 cursor = next_cursor;
-                last_was_ascii_alnum = true;
+                last_was_word = true;
                 continue;
             }
 
             if ch == '-'
-                && last_was_ascii_alnum
+                && last_was_word
                 && let Some((next_ch, _)) = next_char_from(self.text, next_cursor)
-                && next_ch.is_ascii_alphanumeric()
+                && is_cass_tokenizer_word(next_ch)
             {
                 end = next_cursor;
                 cursor = next_cursor;
-                last_was_ascii_alnum = false;
+                last_was_word = false;
                 continue;
             }
 
@@ -150,9 +156,9 @@ impl TokenStream for CassTokenStream<'_> {
         self.token.position = self.token.position.wrapping_add(1);
 
         while let Some((ch, next_cursor)) = next_char_from(self.text, self.cursor) {
-            if ch.is_ascii_alphanumeric() {
+            if is_cass_tokenizer_word(ch) {
                 let offset_from = self.cursor;
-                let offset_to = self.scan_ascii_token(self.cursor);
+                let offset_to = self.scan_word_token(self.cursor);
                 self.token.offset_from = offset_from;
                 self.token.offset_to = offset_to;
                 self.token.text.push_str(&self.text[offset_from..offset_to]);
@@ -523,7 +529,7 @@ impl<T: TokenStream> TokenStream for CjkBigramDecomposeStream<'_, T> {
 /// than the configured limit. CASS has historically retained 256-byte tokens
 /// and dropped tokens starting at 257 bytes, so that behavior is the oracle.
 ///
-/// `CassTokenizer` only emits ASCII alphanumeric runs (optionally hyphenated)
+/// `CassTokenizer` emits Unicode alphanumeric word runs outside the CJK ranges (optionally hyphenated)
 /// plus CJK runs, so ASCII-only in-place lowercasing is behaviorally identical
 /// to Tantivy's generic lowercaser here while avoiding its broader Unicode path.
 #[derive(Clone, Copy, Default)]
@@ -563,7 +569,7 @@ impl<T: TokenStream> TokenStream for CassNormalizeAndLimitStream<T> {
             if token.text.len() > 256 {
                 continue;
             }
-            token.text.make_ascii_lowercase();
+            token.text = token.text.to_lowercase();
             return true;
         }
 
@@ -582,7 +588,7 @@ impl<T: TokenStream> TokenStream for CassNormalizeAndLimitStream<T> {
 /// Register the tokenizers used by cass-compatible lexical fields.
 ///
 /// `hyphen_normalize` pipeline:
-///   1. `CassTokenizer` — matches ASCII alphanumeric runs (with hyphens)
+///   1. `CassTokenizer` — matches Unicode alphanumeric word runs (with hyphens)
 ///      **and** CJK character runs as separate tokens.
 ///   2. `HyphenDecompose` — for each hyphenated token, emits the compound
 ///      form *and* the individual sub-parts (all at the same position) so
@@ -590,7 +596,7 @@ impl<T: TokenStream> TokenStream for CassNormalizeAndLimitStream<T> {
 ///   3. `CjkBigramDecompose` — decomposes CJK-only tokens into overlapping
 ///      character bigrams so that sub-string queries work for Chinese,
 ///      Japanese, and Korean text.
-///   4. `CassNormalizeAndLimit` — applies ASCII lowercase plus the shipping
+///   4. `CassNormalizeAndLimit` — applies Unicode lowercase plus the shipping
 ///      CASS inclusive 256-byte limit (not Tantivy's strict `< 256` predicate).
 ///
 /// `prefix_normalize` is used only for generated edge-ngram fields. Those
@@ -599,6 +605,16 @@ impl<T: TokenStream> TokenStream for CassNormalizeAndLimitStream<T> {
 /// bigram and normalization filters preserves prefix-field query behavior while
 /// avoiding the per-token `HyphenDecompose` layer on the highest-volume basic
 /// postings fields.
+///
+/// Construct the CASS prefix-normalization analyzer used both at ingest and
+/// when a query must reproduce indexed Unicode fragments exactly.
+pub(super) fn cass_prefix_analyzer() -> TextAnalyzer {
+    TextAnalyzer::builder(CassTokenizer::default())
+        .filter(CjkBigramDecompose)
+        .filter(CassNormalizeAndLimit)
+        .build()
+}
+
 pub fn cass_ensure_tokenizer(index: &mut Index) {
     let analyzer = TextAnalyzer::builder(CassTokenizer::default())
         .filter(HyphenDecompose)
@@ -606,10 +622,7 @@ pub fn cass_ensure_tokenizer(index: &mut Index) {
         .filter(CassNormalizeAndLimit)
         .build();
     index.tokenizers().register("hyphen_normalize", analyzer);
-    let prefix_analyzer = TextAnalyzer::builder(CassTokenizer::default())
-        .filter(CjkBigramDecompose)
-        .filter(CassNormalizeAndLimit)
-        .build();
+    let prefix_analyzer = cass_prefix_analyzer();
     index
         .tokenizers()
         .register("prefix_normalize", prefix_analyzer);

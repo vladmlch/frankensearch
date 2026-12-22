@@ -193,7 +193,7 @@ fn two_arm_variants_glob_recognizes_only_the_exact_arm_shape() {
     let canonical_glob = Query::glob(Vec::from([7]), "error*".to_owned());
     let arena = Query::boolean(
         Vec::from([
-            BooleanClause::new(Occur::Should, canonical_term),
+            BooleanClause::new(Occur::Should, canonical_term.clone()),
             BooleanClause::new(Occur::Should, canonical_glob),
         ]),
         Some(BooleanOperator::Or),
@@ -205,6 +205,26 @@ fn two_arm_variants_glob_recognizes_only_the_exact_arm_shape() {
         two_arm_variants_glob(clauses, &arena, *operator),
         Some(clauses[1].query),
         "the canonical two-arm shape must route its glob child through the literal drop"
+    );
+
+    // CASS expands trailing wildcards over the two positional text fields.
+    // Coverage of every glob field by the exact Term arm is the safety
+    // invariant; the number of glob fields is not.
+    let positional_glob = Query::glob(Vec::from([7, 6]), "error*".to_owned());
+    let arena = Query::boolean(
+        Vec::from([
+            BooleanClause::new(Occur::Should, canonical_term),
+            BooleanClause::new(Occur::Should, positional_glob),
+        ]),
+        Some(BooleanOperator::Or),
+    );
+    let QueryNode::Boolean { clauses, operator } = arena.node(arena.root_id()) else {
+        panic!("the fixture must build a Boolean root");
+    };
+    assert_eq!(
+        two_arm_variants_glob(clauses, &arena, *operator),
+        Some(clauses[1].query),
+        "a covered multi-field positional glob must route through the literal drop"
     );
 
     // Every near-miss keeps its literal: the detector only fires when
@@ -255,10 +275,10 @@ fn two_arm_variants_glob_recognizes_only_the_exact_arm_shape() {
             Some(BooleanOperator::Or),
             Occur::Should,
         ),
-        // Multi-field glob.
+        // Multi-field glob with one field outside the exact arm.
         (
             term_over(&[6, 7], "error"),
-            glob_over(&[7, 6], "error*"),
+            glob_over(&[7, 8], "error*"),
             Some(BooleanOperator::Or),
             Occur::Should,
         ),
