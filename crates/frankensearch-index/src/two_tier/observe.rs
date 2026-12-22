@@ -90,25 +90,35 @@ impl FsviV1Observation {
 /// platform allows.
 ///
 /// Prefers the crate's no-atime/no-follow opener (the same one exact v2
-/// admission uses). macOS fails closed when the mount lacks `MNT_NOATIME`.
-/// Elsewhere, where that open is denied or unsupported, this falls back to an
-/// ordinary read-only [`fs::File::open`], whose only observable effects are
-/// a possible atime update and symlink traversal — never weaker than
-/// `VectorIndex::inspect`'s unconditional ordinary open, and never
-/// write-capable.
-#[cfg(target_os = "macos")]
+/// admission uses). When that open reports `NoAtimeUnsupported` — Linux
+/// `EPERM`/`EINVAL`/`EOPNOTSUPP`, or a macOS mount without `MNT_NOATIME` —
+/// read-only observation falls back to an ordinary [`fs::File::open`], whose
+/// only observable effects are a possible atime update and symlink traversal
+/// — never weaker than `VectorIndex::inspect`'s unconditional ordinary open,
+/// and never write-capable. Every other no-follow/admission rejection remains
+/// fail-closed.
 fn open_tier_readonly(path: &Path) -> SearchResult<fs::File> {
-    crate::open_readonly_noatime_nofollow(path)
-        .map_err(|error| admission_error_as_search(error, "two_tier.observe_tier_open", path))
+    match crate::open_readonly_noatime_nofollow(path) {
+        Ok(file) => Ok(file),
+        Err(error) if noatime_is_unsupported(&error) => {
+            fs::File::open(path).map_err(SearchError::Io)
+        }
+        Err(error) => Err(admission_error_as_search(
+            error,
+            "two_tier.observe_tier_open",
+            path,
+        )),
+    }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn open_tier_readonly(path: &Path) -> SearchResult<fs::File> {
-    crate::open_readonly_noatime_nofollow(path)
-        .or_else(|_| fs::File::open(path).map_err(SearchError::Io))
+fn noatime_is_unsupported(error: &crate::FsviAdmissionError) -> bool {
+    matches!(
+        error,
+        crate::FsviAdmissionError::SnapshotRejected(rejected)
+            if rejected.reason == crate::FsviSnapshotRejectionReason::NoAtimeUnsupported
+    )
 }
 
-#[cfg(target_os = "macos")]
 fn admission_error_as_search(
     error: crate::FsviAdmissionError,
     field: &str,
@@ -131,12 +141,13 @@ fn admission_error_as_search(
 /// mtimes are invariant across the call.
 ///
 /// Access metadata is platform-dependent (r3 claim precision, audits
-/// #8366/#8367): macOS requires `MNT_NOATIME` on the open artifact and WAL
-/// descriptors and fails closed before reading when it is absent. Elsewhere,
-/// where the no-atime open is denied or unsupported, the documented fallback
-/// is an ordinary read-only `File::open` — and the v1 WAL sidecar is read via
-/// `wal::read_wal`'s ordinary open — either of which may update atime and
-/// follow symlinks.
+/// #8366/#8367): observation first tries `MNT_NOATIME`/`O_NOATIME` on the
+/// open artifact and WAL descriptors so supported mounts preserve atime to
+/// the nanosecond. Where the no-atime open is denied or unsupported, the
+/// documented fallback is an ordinary read-only `File::open` — and the v1 WAL
+/// sidecar is read via `wal::read_wal`'s ordinary open — either of which may
+/// update atime and follow symlinks. This fallback belongs only to read-only
+/// observation; immutable v2 admission remains fail-closed.
 ///
 /// Contrast with the two open paths this deliberately is not:
 /// - [`VectorIndex::open`](crate::VectorIndex::open) (v1) opens WRITE-capable, deletes a stale WAL
@@ -227,23 +238,22 @@ pub fn observe_tier(path: &Path) -> SearchResult<FsviTierObservation> {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn read_observed_wal(
     path: &Path,
     expected_dimension: usize,
     quantization: crate::Quantization,
 ) -> SearchResult<(Vec<crate::wal::WalEntry>, u8, u64)> {
-    crate::wal::read_wal_noatime(path, expected_dimension, quantization)
-        .map_err(|error| admission_error_as_search(error, "two_tier.observe_wal_open", path))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn read_observed_wal(
-    path: &Path,
-    expected_dimension: usize,
-    quantization: crate::Quantization,
-) -> SearchResult<(Vec<crate::wal::WalEntry>, u8, u64)> {
-    crate::wal::read_wal(path, expected_dimension, quantization)
+    match crate::wal::read_wal_noatime(path, expected_dimension, quantization) {
+        Ok(entries) => Ok(entries),
+        Err(error) if noatime_is_unsupported(&error) => {
+            crate::wal::read_wal(path, expected_dimension, quantization)
+        }
+        Err(error) => Err(admission_error_as_search(
+            error,
+            "two_tier.observe_wal_open",
+            path,
+        )),
+    }
 }
 
 /// Read-only WAL observation for a v1 tier: same parser and same staleness

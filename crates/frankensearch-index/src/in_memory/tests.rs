@@ -45,18 +45,8 @@ pub(super) fn temp_index_path(name: &str) -> PathBuf {
     ))
 }
 
-pub(super) fn owned_temp_dir(name: &str) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nonce = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
-    let parent = std::env::temp_dir().join("frankensearch_in_memory_tests");
-    std::fs::create_dir_all(&parent).expect("create temp parent");
-    let dir = parent.join(format!(
-        "{name}-{}-{}-{nonce}",
-        std::process::id(),
-        test_run_nonce()
-    ));
-    std::fs::create_dir(&dir).expect("create unique owned temp directory");
-    dir
+pub(super) fn owned_temp_dir(name: &str) -> crate::tests::StrictAdmissionTestDir {
+    crate::tests::strict_admission_test_directory(&format!("in-memory-{name}"))
 }
 
 #[cfg(target_os = "linux")]

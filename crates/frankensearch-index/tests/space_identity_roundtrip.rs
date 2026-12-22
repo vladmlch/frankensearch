@@ -19,7 +19,7 @@
 //! reindex instead. This test proves the identity-bearing path those legacy
 //! artifacts must be reindexed onto.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use frankensearch_core::generation::{
     ArtifactGenerationIdentityV1, EmbeddingIdentityBundleV1, QuantizationFormat,
@@ -27,16 +27,177 @@ use frankensearch_core::generation::{
 use frankensearch_core::{BoundQueryEmbedding, SearchError, SpaceIdentityAdmission};
 use frankensearch_index::{FsviV2IdentityBinding, VectorIndex};
 
-fn temp_index_path(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join("frankensearch_space_identity_roundtrip");
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir.join(format!("{name}.fsvi"))
+/// Directory suitable for strict v2 admission. On stock macOS the ordinary
+/// temp volume is not mounted `noatime`, so the fixture allocates a small
+/// private APFS image mounted with `owners,noatime`; other platforms use a
+/// unique ordinary temporary directory.
+struct StrictAdmissionTestDir {
+    directory: std::path::PathBuf,
+    #[cfg(target_os = "macos")]
+    _mount: ApfsImageMount,
 }
 
-fn cleanup(path: &Path) {
-    let _ = std::fs::remove_file(path);
-    let wal_path = path.with_extension("fsvi.wal");
-    let _ = std::fs::remove_file(&wal_path);
+impl StrictAdmissionTestDir {
+    fn path(&self) -> &Path {
+        &self.directory
+    }
+}
+
+impl Drop for StrictAdmissionTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn strict_admission_test_dir(name: &str) -> StrictAdmissionTestDir {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "frankensearch-space-identity-{name}-{}-{now}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&directory).expect("create strict admission test directory");
+    StrictAdmissionTestDir { directory }
+}
+
+#[cfg(target_os = "macos")]
+fn strict_admission_test_dir(name: &str) -> StrictAdmissionTestDir {
+    let mount = ApfsImageMount::attach(name);
+    let directory = mount.path().join(name);
+    std::fs::create_dir(&directory).expect("create strict admission test directory");
+    StrictAdmissionTestDir {
+        directory,
+        _mount: mount,
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct ApfsImageMount {
+    root: std::path::PathBuf,
+    image_path: std::path::PathBuf,
+    mount_point: std::path::PathBuf,
+    device_path: Option<std::path::PathBuf>,
+    attach_attempted: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl ApfsImageMount {
+    fn attach(name: &str) -> Self {
+        use std::process::Command;
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "frankensearch-space-identity-apfs-{name}-{}-{now}",
+            std::process::id()
+        ));
+        let image_path = root.join("fixture.sparseimage");
+        let mount_point = root.join("mount");
+        let mut mount = Self {
+            root,
+            image_path,
+            mount_point,
+            device_path: None,
+            attach_attempted: false,
+        };
+        std::fs::create_dir(&mount.root).expect("create APFS image fixture directory");
+        std::fs::create_dir(&mount.mount_point).expect("create APFS image mount point");
+
+        let volume_name = format!("FsSpaceIdentity{}", std::process::id());
+        let create_output = Command::new("hdiutil")
+            .args([
+                "create",
+                "-size",
+                "16m",
+                "-fs",
+                "Case-sensitive APFS",
+                "-type",
+                "SPARSE",
+                "-volname",
+            ])
+            .arg(&volume_name)
+            .arg("-quiet")
+            .arg(&mount.image_path)
+            .output()
+            .expect("run hdiutil create");
+        assert_command_success(&create_output, "hdiutil create APFS image");
+
+        let attach_output = Command::new("hdiutil")
+            .args(["attach", "-nomount", "-nobrowse"])
+            .arg(&mount.image_path)
+            .output()
+            .expect("run hdiutil attach");
+        mount.attach_attempted = true;
+        assert_command_success(&attach_output, "hdiutil attach APFS image");
+        let attach_stdout = String::from_utf8_lossy(&attach_output.stdout);
+        let device_path = attach_stdout
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .rfind(|field| field.starts_with("/dev/disk"))
+            .map(std::path::PathBuf::from)
+            .expect("hdiutil attach output must include the APFS volume device");
+        let mount_output = Command::new("/sbin/mount")
+            .args(["-o", "owners,noatime", "-t", "apfs"])
+            .arg(&device_path)
+            .arg(&mount.mount_point)
+            .output()
+            .expect("mount attached APFS volume");
+        mount.device_path = Some(device_path);
+        assert_command_success(&mount_output, "mount APFS volume");
+        mount
+    }
+
+    fn path(&self) -> &Path {
+        &self.mount_point
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ApfsImageMount {
+    fn drop(&mut self) {
+        use std::process::Command;
+
+        let detach_target = self.device_path.as_ref().unwrap_or(&self.mount_point);
+        let mut detached = !self.attach_attempted;
+        if self.attach_attempted {
+            detached = Command::new("hdiutil")
+                .arg("detach")
+                .arg(detach_target)
+                .output()
+                .is_ok_and(|output| output.status.success());
+            if !detached {
+                detached = Command::new("hdiutil")
+                    .args(["detach", "-force"])
+                    .arg(detach_target)
+                    .output()
+                    .is_ok_and(|output| output.status.success());
+            }
+        }
+        if !detached {
+            eprintln!(
+                "hdiutil detach {} failed; removing only the unmounted image fixture",
+                detach_target.display()
+            );
+        }
+        let _ = std::fs::remove_file(&self.image_path);
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn assert_command_success(output: &std::process::Output, action: &str) {
+    assert!(
+        output.status.success(),
+        "{action} failed: status {:?}, stdout {}, stderr {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// Lowercase hex encoding of raw fingerprint bytes (test-local; the crate's
@@ -68,8 +229,8 @@ fn fsvi_v2_identity(model_id: &str, dimension: u32) -> EmbeddingIdentityBundleV1
 
 #[test]
 fn create_v2_roundtrip_joins_and_certifies_through_real_artifact() -> Result<(), String> {
-    let path = temp_index_path("create_v2_conformance");
-    cleanup(&path);
+    let fixture = strict_admission_test_dir("create-v2-conformance");
+    let path = fixture.path().join("create_v2_conformance.fsvi");
     let dim = 8_usize;
 
     // WRITE: the actual production v2 writer path.
@@ -166,6 +327,5 @@ fn create_v2_roundtrip_joins_and_certifies_through_real_artifact() -> Result<(),
     };
     assert_eq!(field, "query_embedding.quality.space_identity");
 
-    cleanup(&path);
     Ok(())
 }

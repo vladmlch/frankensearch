@@ -799,11 +799,7 @@ fn admitted_v2_load_preserves_embedder_identity_strings() {
     // id/revision strings alongside the space fingerprint C3 already
     // preserves. Own directory: admission fails closed with
     // DirectoryChangedDuringRead when sibling test files churn the dir.
-    let dir = std::env::temp_dir()
-        .join("frankensearch_in_memory_tests")
-        .join("admitted_v2_embedder_identity_dir");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create isolated admission dir");
+    let dir = owned_temp_dir("admitted_v2_embedder_identity_dir");
     let path = dir.join("admitted_v2_embedder_identity.fsvi");
     let dim = 8;
     let (doc_ids, vectors) = identity_rows(dim, 3);

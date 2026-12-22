@@ -558,7 +558,7 @@ fn fsvi_v2_writer_refuses_to_publish_beside_an_existing_wal() {
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn completed_sibling_publication_uses_sealed_bytes_and_preserves_evidence() {
-    let directory = tempfile::tempdir().expect("private publication directory");
+    let directory = strict_admission_test_directory("private-publication");
     let destination = directory.path().join("current.fsvi");
     let completed_sibling = directory.path().join("completed.fsvi");
     let binding = fsvi_v2_binding(
@@ -619,7 +619,7 @@ fn completed_sibling_publication_uses_sealed_bytes_and_preserves_evidence() {
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn completed_sibling_alias_path_is_rejected_without_touching_evidence() {
-    let directory = tempfile::tempdir().expect("private publication directory");
+    let directory = strict_admission_test_directory("private-publication");
     let completed_sibling = directory.path().join("completed.fsvi");
     let destination_alias = directory.path().join(".").join("completed.fsvi");
     let binding = fsvi_v2_binding("completed-sibling-alias", 4, Quantization::F16, 36, 0x96);
@@ -662,7 +662,7 @@ fn completed_sibling_alias_path_is_rejected_without_touching_evidence() {
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn completed_sibling_cannot_alias_destination_wal_path() {
-    let directory = tempfile::tempdir().expect("private publication directory");
+    let directory = strict_admission_test_directory("private-publication");
     let destination = directory.path().join("current.fsvi");
     let completed_sibling = wal::wal_path_for(&destination);
     let binding = fsvi_v2_binding(
@@ -716,7 +716,7 @@ fn completed_sibling_cannot_alias_destination_wal_path() {
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn rejected_completed_sibling_leaves_old_main_and_wal_untouched() {
-    let directory = tempfile::tempdir().expect("private publication directory");
+    let directory = strict_admission_test_directory("private-publication");
     let destination = directory.path().join("current.fsvi");
     let completed_sibling = directory.path().join("completed.fsvi");
     let actual_binding =
@@ -801,7 +801,7 @@ fn rejected_completed_sibling_leaves_old_main_and_wal_untouched() {
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn pre_replace_failure_leaves_old_generation_and_completed_evidence_untouched() {
-    let directory = tempfile::tempdir().expect("private publication directory");
+    let directory = strict_admission_test_directory("private-publication");
     let destination = directory.path().join("current.fsvi");
     let completed_sibling = directory.path().join("completed.fsvi");
     let binding = fsvi_v2_binding("pre-replace-failure", 4, Quantization::F16, 44, 0xa4);
@@ -860,7 +860,7 @@ fn pre_replace_failure_leaves_old_generation_and_completed_evidence_untouched() 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn corrupt_durable_temp_is_rejected_before_old_generation_is_touched() {
-    let directory = tempfile::tempdir().expect("private publication directory");
+    let directory = strict_admission_test_directory("private-publication");
     let destination = directory.path().join("current.fsvi");
     let completed_sibling = directory.path().join("completed.fsvi");
     let binding = fsvi_v2_binding(
@@ -927,7 +927,7 @@ fn corrupt_durable_temp_is_rejected_before_old_generation_is_touched() {
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn post_main_sync_failure_leaves_v2_plus_wal_fail_closed() {
-    let directory = tempfile::tempdir().expect("private publication directory");
+    let directory = strict_admission_test_directory("private-publication");
     let destination = directory.path().join("current.fsvi");
     let completed_sibling = directory.path().join("completed.fsvi");
     let binding = fsvi_v2_binding("post-main-sync-failure", 4, Quantization::F16, 51, 0xb1);
@@ -995,7 +995,7 @@ fn post_main_sync_failure_leaves_v2_plus_wal_fail_closed() {
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn post_wal_sync_failure_leaves_exact_admissible_v2_generation() {
-    let directory = tempfile::tempdir().expect("private publication directory");
+    let directory = strict_admission_test_directory("private-publication");
     let destination = directory.path().join("current.fsvi");
     let completed_sibling = directory.path().join("completed.fsvi");
     let binding = fsvi_v2_binding("post-wal-sync-failure", 4, Quantization::F16, 56, 0xb6);
@@ -1060,7 +1060,7 @@ fn post_wal_sync_failure_leaves_exact_admissible_v2_generation() {
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 #[test]
 fn completed_sibling_publication_is_typed_and_non_mutating_without_noatime() {
-    let directory = tempfile::tempdir().expect("private publication directory");
+    let directory = strict_admission_test_directory("private-publication");
     let destination = directory.path().join("current.fsvi");
     let completed_sibling = directory.path().join("completed.fsvi");
     let binding = fsvi_v2_binding(

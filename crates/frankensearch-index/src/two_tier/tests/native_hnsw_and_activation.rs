@@ -22,7 +22,7 @@ fn bound_query(identity: &EmbeddingIdentityBundleV1, vector: &[f32]) -> BoundQue
 
 #[test]
 fn native_graph_load_rejects_policy_changes_without_replacing_either_tier() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = temp_index_dir("native-hnsw-activation");
     let root = directory.path().canonicalize().unwrap();
     let fast_path = root.join("fast.fsvi");
     let quality_path = root.join("quality.fsvi");
@@ -162,7 +162,7 @@ fn native_graph_load_rejects_policy_changes_without_replacing_either_tier() {
 
 #[test]
 fn native_graph_persistence_requires_present_graph_and_quality_owner() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = temp_index_dir("native-hnsw-activation");
     let root = directory.path().canonicalize().unwrap();
     let fast_path = root.join("fast.fsvi");
     let graph_path = root.join("missing.fshnsw");
@@ -192,7 +192,7 @@ fn native_graph_persistence_requires_present_graph_and_quality_owner() {
 #[test]
 fn native_graph_save_refuses_vector_and_receipt_aliases_before_writing() {
     for vector_name in ["graph.fshnsw", "graph.fshnsw.receipt"] {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = temp_index_dir("native-hnsw-activation");
         let root = directory.path().canonicalize().unwrap();
         let fast_path = root.join(vector_name);
         let graph_path = root.join("graph.fshnsw");
@@ -239,7 +239,7 @@ fn native_graph_save_refuses_vector_and_receipt_aliases_before_writing() {
 #[test]
 fn native_fast_full_beam_matches_exact_with_tombstones_and_independent_quality() {
     for precision in [QuantizationFormat::F16, QuantizationFormat::F32] {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = temp_index_dir("native-hnsw-activation");
         let fast_path = directory.path().join("fast.fsvi");
         let quality_path = directory.path().join("quality.fsvi");
         let (binding, mut identity) = fsvi_v2_binding("native-fast-model", 4, 70);
@@ -412,7 +412,7 @@ fn native_fast_full_beam_matches_exact_with_tombstones_and_independent_quality()
 
 #[test]
 fn native_fast_coverage_counts_approximate_candidates_not_the_exact_oracle() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = temp_index_dir("native-hnsw-activation");
     let fast_path = directory.path().join("fast.fsvi");
     let (binding, identity) = fsvi_v2_binding("native-fast-coverage", 4, 73);
     let mut ids = ["a", "b", "c", "d"];
@@ -470,7 +470,7 @@ fn native_fast_coverage_counts_approximate_candidates_not_the_exact_oracle() {
 #[test]
 fn native_quality_full_beam_matches_exact_with_tombstones_and_partial_coverage() {
     for precision in [QuantizationFormat::F16, QuantizationFormat::F32] {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = temp_index_dir("native-hnsw-activation");
         let fast_path = directory.path().join("fast.fsvi");
         let quality_path = directory.path().join("quality.fsvi");
         let (fast_binding, _) = fsvi_v2_binding("native-quality-fast", 4, 71);
@@ -587,7 +587,7 @@ fn native_quality_full_beam_matches_exact_with_tombstones_and_partial_coverage()
 
 #[test]
 fn native_quality_coverage_counts_approximate_candidates_not_the_exact_oracle() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = temp_index_dir("native-hnsw-activation");
     let fast_path = directory.path().join("fast.fsvi");
     let quality_path = directory.path().join("quality.fsvi");
     let (fast_binding, _) = fsvi_v2_binding("native-coverage-fast", 4, 72);
@@ -651,7 +651,7 @@ fn native_quality_coverage_counts_approximate_candidates_not_the_exact_oracle() 
 #[test]
 fn native_policies_survive_transactional_replacement_and_missing_quality() {
     for enable_fast in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = temp_index_dir("native-hnsw-activation");
         let make_generation = |sequence, quality_doc: Option<&str>| {
             let generation_dir = directory.path().join(format!("generation-{sequence}"));
             fs::create_dir(&generation_dir).unwrap();

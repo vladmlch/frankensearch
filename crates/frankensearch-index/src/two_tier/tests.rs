@@ -1,7 +1,6 @@
 #[cfg(feature = "ann")]
 use std::collections::HashSet;
 use std::fs;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use frankensearch_core::generation::{ArtifactGenerationIdentityV1, QuantizationFormat};
 use frankensearch_core::{
@@ -31,15 +30,8 @@ mod native_hnsw_and_activation;
 mod observe_and_publish;
 mod v2_admission;
 
-fn temp_index_dir(label: &str) -> PathBuf {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "frankensearch-two-tier-{label}-{}-{timestamp}",
-        std::process::id()
-    ))
+fn temp_index_dir(label: &str) -> crate::tests::StrictAdmissionTestDir {
+    crate::tests::strict_admission_test_directory(&format!("two-tier-{label}"))
 }
 
 fn write_index_file(path: &Path, rows: &[(&str, &[f32])]) -> SearchResult<()> {
