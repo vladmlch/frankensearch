@@ -4,17 +4,15 @@ use super::*;
 fn empty_manifest_has_stable_wire_golden() -> TestResult {
     let manifest = Manifest::empty(1, 0x1122_3344_5566_7788, 0);
     let bytes = manifest.to_bytes()?;
-    // GOLDEN-CHANGE: the 0.4.0 package release (the public API breaks:
-    // the CJK analyzer variant and the docid lease reports) advances
-    // producer metadata, not the wire format. Bytes 36..40 are
-    // `CURRENT_ENGINE_VERSION` (0.4.0 => `00 00 04 00`); the trailing CRC32
-    // (zlib, little-endian) covers all prior bytes, the method that
-    // reproduces every retained image below. The 0.3.5 image, written by
-    // main-built binaries and never published, joins the still-readable
-    // list.
+    // GOLDEN-CHANGE: the 0.4.1 hotfix release advances producer metadata,
+    // not the wire format. Bytes 36..40 are `CURRENT_ENGINE_VERSION`
+    // (0.4.1 => `01 00 04 00`); the trailing CRC32 (zlib, little-endian)
+    // covers all prior bytes, the method that reproduces every retained
+    // image below. The 0.4.0 and 0.3.5 images, written by main-built
+    // binaries and never published, join the still-readable list.
     let expected = hex_bytes(
         "46534c584d414e0002000000010000000000000000000000000000008877665544332211\
-         00000400000000000000000000000000000000000000000020d1b7d3",
+         01000400000000000000000000000000000000000000000007b49252",
     );
     assert_eq!(bytes, expected);
     assert_eq!(Manifest::from_bytes(&bytes)?, manifest);
@@ -22,6 +20,11 @@ fn empty_manifest_has_stable_wire_golden() -> TestResult {
     // Keep previous producers' exact wire images readable and writable;
     // only their engine-version word and the covering CRC differ.
     for (version, wire_hex) in [
+        (
+            pack_engine_version(0, 4, 0),
+            "46534c584d414e0002000000010000000000000000000000000000008877665544332211\
+             00000400000000000000000000000000000000000000000020d1b7d3",
+        ),
         (
             pack_engine_version(0, 3, 5),
             "46534c584d414e0002000000010000000000000000000000000000008877665544332211\
