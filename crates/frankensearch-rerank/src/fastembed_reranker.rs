@@ -255,7 +255,9 @@ fn validate_rerank_results(
             )));
         }
         if seen[index] {
-            return Err(invalid(format!("fastembed returned duplicate index {index}")));
+            return Err(invalid(format!(
+                "fastembed returned duplicate index {index}"
+            )));
         }
         if !score.is_finite() {
             return Err(invalid(format!(

@@ -678,7 +678,7 @@ fn grace_expired_gc_removes_every_repair_orphan_without_touching_authority() -> 
         ".tmp-ready-repair-MANIFEST-00000000000000aa",
         ".tmp-corrupt-MANIFEST-00000000000000aa",
         ".tmp-corrupt-manifest-fec-00000000000000aa",
-        ".tmp-corrupt-manifest-00000000000000aa",
+        ".tmp-corrupt-manifest-00000000000000ab",
     ];
     for (offset, name) in orphans.iter().enumerate() {
         std::fs::write(index.path().join(name), format!("orphan {offset}"))?;

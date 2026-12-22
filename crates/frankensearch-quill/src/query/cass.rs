@@ -611,10 +611,9 @@ impl CassQueryParser {
                     // it on the ordinary exact/prefix path so FS-013's exact
                     // dominance and XRP-003's exact-only retry apply uniformly
                     // to ASCII and Cyrillic.
-                    return Ok(Some(self.lower_exact_or_prefix_term(
-                        &fragments.terms[0],
-                        expand_prefix,
-                    )));
+                    return Ok(Some(
+                        self.lower_exact_or_prefix_term(&fragments.terms[0], expand_prefix),
+                    ));
                 }
                 if cass_needs_indexed_fragments(raw) || cass_has_mixed_ascii_cjk(raw) {
                     let word_tail = fragments

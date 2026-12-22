@@ -18,9 +18,9 @@ use crate::model_manifest::{
 };
 
 use super::helpers::{
-    AcquisitionLock, StagingDirGuard, TempFileGuard, acquisition_phase_progress, acquisition_receipt,
-    acquisition_transport_progress, bounded_download_failure_reason, bounded_http_body_error,
-    check_acquisition_cancel, client_error_to_search, copy_local_artifact,
+    AcquisitionLock, StagingDirGuard, TempFileGuard, acquisition_phase_progress,
+    acquisition_receipt, acquisition_transport_progress, bounded_download_failure_reason,
+    bounded_http_body_error, check_acquisition_cancel, client_error_to_search, copy_local_artifact,
     create_unique_staging_dir, diagnostic_source_host, frozen_source_hosts,
     legacy_manifest_from_frozen, response_content_length, sha256_digest_hex, total_frozen_bytes,
     validate_lifecycle_manifest,

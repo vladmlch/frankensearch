@@ -201,26 +201,29 @@ fn writer_gc_unions_both_slots_honors_grace_and_is_idempotent() -> TestResult {
         b"quarantined operator data",
     )?;
     std::fs::write(
-        directory.path().join("SEG-000000000000000f.fslx"),
+        directory.path().join("SEG-0000000000000011.fslx"),
         b"user data",
     )?;
     std::fs::create_dir(directory.path().join(".tmp-directory"))?;
 
     #[cfg(unix)]
     let outside_fixture = {
-        use std::os::unix::ffi::OsStringExt;
-
         let outside = tempdir()?;
         let target = outside.path().join("outside-data");
         std::fs::write(&target, b"outside")?;
         std::os::unix::fs::symlink(&target, directory.path().join("seg-000000000000000f.fslx"))?;
         std::os::unix::fs::symlink(&target, directory.path().join(".tmp-link"))?;
-        std::fs::write(
-            directory
-                .path()
-                .join(OsString::from_vec(b".tmp-nonutf8-\xff".to_vec())),
-            b"non-UTF-8 user data",
-        )?;
+        #[cfg(not(target_os = "macos"))]
+        {
+            use std::os::unix::ffi::OsStringExt;
+
+            std::fs::write(
+                directory
+                    .path()
+                    .join(OsString::from_vec(b".tmp-nonutf8-\xff".to_vec())),
+                b"non-UTF-8 user data",
+            )?;
+        }
 
         let before_open = directory_bytes(directory.path())?;
         let snapshot = KeeperSnapshot::open(directory.path(), DEFAULT_SCHEMA)?;
@@ -278,7 +281,7 @@ fn writer_gc_unions_both_slots_honors_grace_and_is_idempotent() -> TestResult {
     assert!(directory.path().join("notes.fec").exists());
     assert!(directory.path().join(".quarantine").exists());
     assert!(directory.path().join(&quarantine_name).exists());
-    assert!(directory.path().join("SEG-000000000000000f.fslx").exists());
+    assert!(directory.path().join("SEG-0000000000000011.fslx").exists());
     assert!(directory.path().join(".tmp-directory").is_dir());
     #[cfg(unix)]
     {
@@ -289,13 +292,17 @@ fn writer_gc_unions_both_slots_honors_grace_and_is_idempotent() -> TestResult {
                 .join("seg-000000000000000f.fslx")
                 .is_symlink()
         );
-        use std::os::unix::ffi::OsStringExt;
-        assert!(
-            directory
-                .path()
-                .join(OsString::from_vec(b".tmp-nonutf8-\xff".to_vec()))
-                .exists()
-        );
+        #[cfg(not(target_os = "macos"))]
+        {
+            use std::os::unix::ffi::OsStringExt;
+
+            assert!(
+                directory
+                    .path()
+                    .join(OsString::from_vec(b".tmp-nonutf8-\xff".to_vec()))
+                    .exists()
+            );
+        }
         assert_eq!(std::fs::read(&outside_fixture.1)?, b"outside");
     }
     assert!(

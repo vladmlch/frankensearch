@@ -71,9 +71,8 @@ use admission::{
 };
 use results::{
     NormalizedExclusions, filter_scored_results_by_negations, filter_vector_hits_by_negations,
-    fused_hits_to_scored_results, is_shipped_hash_embedder,
-    promoted_quality_source, scaled_budget, should_lexical_short_circuit, vector_exclusion_source,
-    vector_hits_to_scored_results,
+    fused_hits_to_scored_results, is_shipped_hash_embedder, promoted_quality_source, scaled_budget,
+    should_lexical_short_circuit, vector_exclusion_source, vector_hits_to_scored_results,
 };
 use telemetry::CpuJiffiesSnapshot;
 
@@ -493,7 +492,9 @@ impl TwoTierSearcher {
                 result.as_ref().is_err_and(terminal_query_embedding_error)
             }) {
                 return std::task::Poll::Ready((
-                    embed_timed.take().expect("terminal embedding output is present"),
+                    embed_timed
+                        .take()
+                        .expect("terminal embedding output is present"),
                     (None, Duration::ZERO),
                 ));
             }
@@ -505,8 +506,12 @@ impl TwoTierSearcher {
             }
             if embed_timed.is_some() && lexical_timed.is_some() {
                 std::task::Poll::Ready((
-                    embed_timed.take().expect("completed embedding output is present"),
-                    lexical_timed.take().expect("completed lexical output is present"),
+                    embed_timed
+                        .take()
+                        .expect("completed embedding output is present"),
+                    lexical_timed
+                        .take()
+                        .expect("completed lexical output is present"),
                 ))
             } else {
                 std::task::Poll::Pending

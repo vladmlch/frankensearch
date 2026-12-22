@@ -373,7 +373,7 @@ fn writer_admission_replaces_a_live_pid_record_with_a_stale_start_nonce() -> Tes
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn stale_writer_start_nonce_is_not_reported_as_live() -> TestResult {
     let directory = tempdir()?;
@@ -386,6 +386,25 @@ fn stale_writer_start_nonce_is_not_reported_as_live() -> TestResult {
     std::fs::write(&lock_path, stale.to_bytes())?;
 
     assert!(!detect_live_writer(directory.path()));
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+#[test]
+fn unobservable_writer_start_nonce_is_conservatively_reported_as_live() -> TestResult {
+    let directory = tempdir()?;
+    let lock_path = directory.path().join("LOCK");
+    let current = WriterLockRecord::current(&lock_path)?;
+    let stale = WriterLockRecord {
+        pid_start_nonce: current.pid_start_nonce ^ 1,
+        ..current
+    };
+    std::fs::write(&lock_path, stale.to_bytes())?;
+
+    assert!(
+        detect_live_writer(directory.path()),
+        "without a process-start witness, a live pid must conservatively remain live"
+    );
     Ok(())
 }
 
