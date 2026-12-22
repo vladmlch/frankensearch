@@ -2,6 +2,38 @@
 
 use super::*;
 
+fn durability_sidecar_fixture_path(fsvi_path: &Path) -> PathBuf {
+    let mut sidecar = fsvi_path.as_os_str().to_os_string();
+    sidecar.push(".fec");
+    PathBuf::from(sidecar)
+}
+
+fn write_v2_durability_sidecar_fixture(fsvi_path: &Path, source: &[u8]) -> PathBuf {
+    const SYMBOL_SIZE: usize = 512;
+    let symbol_size = u32::try_from(SYMBOL_SIZE).expect("fixture symbol width");
+    let k_source = u32::try_from(source.len().div_ceil(SYMBOL_SIZE).max(1))
+        .expect("fixture source symbol count");
+    let source_len = u64::try_from(source.len()).expect("fixture source length");
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"FSDR");
+    bytes.extend_from_slice(&2_u16.to_le_bytes());
+    bytes.extend_from_slice(&symbol_size.to_le_bytes());
+    bytes.extend_from_slice(&k_source.to_le_bytes());
+    bytes.extend_from_slice(&source_len.to_le_bytes());
+    bytes.extend_from_slice(&crc32(source).to_le_bytes());
+    bytes.extend_from_slice(&xxhash_rust::xxh3::xxh3_64(source).to_le_bytes());
+    bytes.extend_from_slice(&1_u32.to_le_bytes());
+    bytes.extend_from_slice(&0_u32.to_le_bytes());
+    bytes.extend_from_slice(&symbol_size.to_le_bytes());
+    bytes.extend_from_slice(&vec![0_u8; SYMBOL_SIZE]);
+    bytes.extend_from_slice(&crc32(&bytes).to_le_bytes());
+
+    let sidecar_path = durability_sidecar_fixture_path(fsvi_path);
+    fs::write(&sidecar_path, bytes).expect("write durability sidecar fixture");
+    sidecar_path
+}
+
 // ─── WAL integration tests ─────────────────────────────────────────
 
 /// Fleet-review critical regression pin: an update whose WAL append
@@ -347,6 +379,98 @@ fn install_replacement_with_carried_generation_supersedes_stale_wal() {
     );
 
     std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn writer_reopen_invalidates_stale_generation_parity_sidecar() {
+    let path = temp_index_path("stale-generation-fec-reopen");
+    let mut writer = VectorIndex::create(&path, "old", 4).expect("writer");
+    writer
+        .write_record("main-old", &[1.0, 0.0, 0.0, 0.0])
+        .expect("write old main");
+    writer.finish().expect("finish old main");
+    let old_bytes = fs::read(&path).expect("read old generation bytes");
+    let fec_path = write_v2_durability_sidecar_fixture(&path, &old_bytes);
+
+    let replacement_path = path.with_extension("replacement");
+    let destination_gen =
+        VectorIndex::peek_compaction_gen(&path).expect("peek destination generation");
+    let mut replacement_writer = VectorIndex::create(&replacement_path, "old", 4)
+        .expect("replacement writer")
+        .with_generation(next_generation(destination_gen));
+    replacement_writer
+        .write_record("main-old", &[1.0, 0.0, 0.0, 0.0])
+        .expect("write replacement record");
+    replacement_writer.finish().expect("finish replacement");
+    let replacement_bytes = fs::read(&replacement_path).expect("read replacement bytes");
+    assert_ne!(
+        xxhash_rust::xxh3::xxh3_64(&old_bytes),
+        xxhash_rust::xxh3::xxh3_64(&replacement_bytes),
+        "the fixture must isolate a generation-only byte witness change"
+    );
+
+    // Simulate the crash window after the replacement bytes became visible but
+    // before their publisher unlinked the predecessor's parity sidecar.
+    fs::write(&path, replacement_bytes).expect("install replacement bytes into crash fixture");
+    assert!(fec_path.exists());
+    let reader = VectorIndex::open_read_only(&path).expect("read-only reopen");
+    assert!(
+        fec_path.exists(),
+        "read-only reopen is side-effect-free and must not unlink parity"
+    );
+    drop(reader);
+
+    let reopened = VectorIndex::open(&path).expect("writer reopen validates parity witness");
+    assert!(
+        !fec_path.exists(),
+        "stale previous-generation parity must be invalidated before mutation ownership resumes"
+    );
+    assert!(
+        reopened
+            .live_doc_ids()
+            .expect("live ids")
+            .contains("main-old")
+    );
+}
+
+#[test]
+fn writer_reopen_retains_current_generation_parity_sidecar() {
+    let path = temp_index_path("current-generation-fec-reopen");
+    let mut writer = VectorIndex::create(&path, "test", 4).expect("writer");
+    writer
+        .write_record("main", &[1.0, 0.0, 0.0, 0.0])
+        .expect("write main");
+    writer.finish().expect("finish main");
+    let current_bytes = fs::read(&path).expect("read current generation bytes");
+    let fec_path = write_v2_durability_sidecar_fixture(&path, &current_bytes);
+
+    let reopened = VectorIndex::open(&path).expect("writer reopen");
+    assert_eq!(reopened.record_count(), 1);
+    assert!(
+        fec_path.exists(),
+        "a witness matching the current bytes is not stale and must be retained"
+    );
+}
+
+#[test]
+fn writer_reopen_invalidates_crc_torn_parity_sidecar() {
+    let path = temp_index_path("crc-torn-fec-reopen");
+    let mut writer = VectorIndex::create(&path, "test", 4).expect("writer");
+    writer
+        .write_record("main", &[1.0, 0.0, 0.0, 0.0])
+        .expect("write main");
+    writer.finish().expect("finish main");
+    let current_bytes = fs::read(&path).expect("read current generation bytes");
+    let fec_path = write_v2_durability_sidecar_fixture(&path, &current_bytes);
+    let mut torn = fs::read(&fec_path).expect("read sidecar fixture");
+    torn[10] ^= 0x5a;
+    fs::write(&fec_path, torn).expect("write torn sidecar fixture");
+
+    let _reopened = VectorIndex::open(&path).expect("writer reopen rejects torn parity");
+    assert!(
+        !fec_path.exists(),
+        "a trailer that fails its own integrity check must never remain available to repair"
+    );
 }
 
 #[cfg(unix)]

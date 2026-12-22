@@ -1,7 +1,7 @@
 use std::fs;
 #[cfg(unix)]
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -515,6 +515,304 @@ pub fn sync_parent_directory(path: &Path) -> SearchResult<()> {
     Ok(())
 }
 
+const REPAIR_TRAILER_MAGIC: [u8; 4] = *b"FSDR";
+const REPAIR_TRAILER_VERSION_V1: u16 = 1;
+const REPAIR_TRAILER_VERSION_V2: u16 = 2;
+const REPAIR_TRAILER_CRC_BYTES: u64 = 4;
+const REPAIR_TRAILER_MIN_BYTES: u64 = 34;
+const REPAIR_TRAILER_V2_MIN_BYTES: u64 = 42;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DurabilitySidecarWitness {
+    len: u64,
+    crc32: u32,
+    xxh3: u64,
+}
+
+fn durability_sidecar_path(fsvi_path: &Path) -> PathBuf {
+    let mut sidecar = fsvi_path.as_os_str().to_os_string();
+    sidecar.push(".fec");
+    PathBuf::from(sidecar)
+}
+
+fn durability_sidecar_corruption(path: &Path, detail: &str) -> SearchError {
+    SearchError::IndexCorrupted {
+        path: path.to_path_buf(),
+        detail: format!("invalid durability sidecar: {detail}"),
+    }
+}
+
+fn read_crc_array<const N: usize>(
+    reader: &mut impl Read,
+    hasher: &mut Crc32,
+    cursor: &mut u64,
+    path: &Path,
+) -> SearchResult<[u8; N]> {
+    let mut bytes = [0_u8; N];
+    reader.read_exact(&mut bytes).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            durability_sidecar_corruption(path, "truncated trailer payload")
+        } else {
+            SearchError::Io(error)
+        }
+    })?;
+    hasher.update(&bytes);
+    *cursor = cursor
+        .checked_add(u64::try_from(N).map_err(|_| {
+            durability_sidecar_corruption(path, "fixed field width does not fit u64")
+        })?)
+        .ok_or_else(|| durability_sidecar_corruption(path, "trailer cursor overflow"))?;
+    Ok(bytes)
+}
+
+fn skip_crc_bytes(
+    reader: &mut impl Read,
+    hasher: &mut Crc32,
+    cursor: &mut u64,
+    mut len: u64,
+    path: &Path,
+) -> SearchResult<()> {
+    let mut buffer = [0_u8; 8192];
+    while len > 0 {
+        let width = usize::try_from(len.min(u64::try_from(buffer.len()).map_err(|_| {
+            durability_sidecar_corruption(path, "checksum buffer width does not fit u64")
+        })?))
+        .map_err(|_| durability_sidecar_corruption(path, "symbol chunk width overflows usize"))?;
+        let read = reader.read(&mut buffer[..width]).map_err(SearchError::Io)?;
+        if read == 0 {
+            return Err(durability_sidecar_corruption(
+                path,
+                "truncated repair symbol payload",
+            ));
+        }
+        hasher.update(&buffer[..read]);
+        let read_u64 = u64::try_from(read)
+            .map_err(|_| durability_sidecar_corruption(path, "read width does not fit u64"))?;
+        *cursor = cursor
+            .checked_add(read_u64)
+            .ok_or_else(|| durability_sidecar_corruption(path, "trailer cursor overflow"))?;
+        len = len.saturating_sub(read_u64);
+    }
+    Ok(())
+}
+
+fn read_u16_crc(
+    reader: &mut impl Read,
+    hasher: &mut Crc32,
+    cursor: &mut u64,
+    path: &Path,
+) -> SearchResult<u16> {
+    Ok(u16::from_le_bytes(read_crc_array(
+        reader, hasher, cursor, path,
+    )?))
+}
+
+fn read_u32_crc(
+    reader: &mut impl Read,
+    hasher: &mut Crc32,
+    cursor: &mut u64,
+    path: &Path,
+) -> SearchResult<u32> {
+    Ok(u32::from_le_bytes(read_crc_array(
+        reader, hasher, cursor, path,
+    )?))
+}
+
+fn read_u64_crc(
+    reader: &mut impl Read,
+    hasher: &mut Crc32,
+    cursor: &mut u64,
+    path: &Path,
+) -> SearchResult<u64> {
+    Ok(u64::from_le_bytes(read_crc_array(
+        reader, hasher, cursor, path,
+    )?))
+}
+
+/// Parse a durability sidecar without allocating its repair symbols.
+///
+/// The durability implementation itself was removed from this workspace, but
+/// its v1/v2 trailer contract is still the external integration boundary for
+/// any `.fec` a publisher leaves beside a legacy FSVI. Validating the trailer
+/// CRC and exact byte layout here prevents a torn or hostile sidecar from
+/// being treated as a generation witness.
+fn read_durability_sidecar_witness(
+    sidecar_path: &Path,
+) -> SearchResult<Option<DurabilitySidecarWitness>> {
+    let metadata = match fs::metadata(sidecar_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(SearchError::Io(error)),
+    };
+    let sidecar_len = metadata.len();
+    if sidecar_len < REPAIR_TRAILER_MIN_BYTES {
+        return Err(durability_sidecar_corruption(
+            sidecar_path,
+            "trailer is shorter than the v1 fixed header",
+        ));
+    }
+    let payload_len = sidecar_len
+        .checked_sub(REPAIR_TRAILER_CRC_BYTES)
+        .ok_or_else(|| durability_sidecar_corruption(sidecar_path, "missing trailer crc"))?;
+
+    let file = fs::File::open(sidecar_path).map_err(SearchError::Io)?;
+    let mut limited = (&file).take(payload_len);
+    let mut hasher = Crc32::new();
+    let mut cursor = 0_u64;
+
+    let magic = read_crc_array(&mut limited, &mut hasher, &mut cursor, sidecar_path)?;
+    if magic != REPAIR_TRAILER_MAGIC {
+        return Err(durability_sidecar_corruption(
+            sidecar_path,
+            "magic mismatch",
+        ));
+    }
+    let version = read_u16_crc(&mut limited, &mut hasher, &mut cursor, sidecar_path)?;
+    if version == REPAIR_TRAILER_VERSION_V2 && sidecar_len < REPAIR_TRAILER_V2_MIN_BYTES {
+        return Err(durability_sidecar_corruption(
+            sidecar_path,
+            "trailer is shorter than the v2 fixed header",
+        ));
+    }
+    if !matches!(
+        version,
+        REPAIR_TRAILER_VERSION_V1 | REPAIR_TRAILER_VERSION_V2
+    ) {
+        return Err(durability_sidecar_corruption(
+            sidecar_path,
+            "unsupported trailer version",
+        ));
+    }
+
+    let symbol_size = read_u32_crc(&mut limited, &mut hasher, &mut cursor, sidecar_path)?;
+    let k_source = read_u32_crc(&mut limited, &mut hasher, &mut cursor, sidecar_path)?;
+    let source_len = read_u64_crc(&mut limited, &mut hasher, &mut cursor, sidecar_path)?;
+    let source_crc32 = read_u32_crc(&mut limited, &mut hasher, &mut cursor, sidecar_path)?;
+    let source_xxh3 = if version == REPAIR_TRAILER_VERSION_V2 {
+        read_u64_crc(&mut limited, &mut hasher, &mut cursor, sidecar_path)?
+    } else {
+        0
+    };
+    let repair_symbol_count = read_u32_crc(&mut limited, &mut hasher, &mut cursor, sidecar_path)?;
+
+    if symbol_size == 0 {
+        return Err(durability_sidecar_corruption(
+            sidecar_path,
+            "zero symbol size",
+        ));
+    }
+    if k_source == 0 && source_len > 0 {
+        return Err(durability_sidecar_corruption(
+            sidecar_path,
+            "non-empty source declares zero source symbols",
+        ));
+    }
+
+    for _ in 0..repair_symbol_count {
+        let _esi = read_u32_crc(&mut limited, &mut hasher, &mut cursor, sidecar_path)?;
+        let symbol_len = read_u32_crc(&mut limited, &mut hasher, &mut cursor, sidecar_path)?;
+        skip_crc_bytes(
+            &mut limited,
+            &mut hasher,
+            &mut cursor,
+            u64::from(symbol_len),
+            sidecar_path,
+        )?;
+    }
+    if cursor != payload_len {
+        return Err(durability_sidecar_corruption(
+            sidecar_path,
+            "declared symbols do not cover the exact trailer payload",
+        ));
+    }
+    let actual_crc = hasher.finalize();
+
+    let mut crc_bytes = [0_u8; 4];
+    (&file)
+        .read_exact(&mut crc_bytes)
+        .map_err(SearchError::Io)?;
+    let expected_crc = u32::from_le_bytes(crc_bytes);
+    if actual_crc != expected_crc {
+        return Err(durability_sidecar_corruption(
+            sidecar_path,
+            "trailer crc mismatch",
+        ));
+    }
+
+    Ok(Some(DurabilitySidecarWitness {
+        len: source_len,
+        crc32: source_crc32,
+        xxh3: source_xxh3,
+    }))
+}
+
+fn witness_matches_source(witness: DurabilitySidecarWitness, source: &[u8]) -> bool {
+    let Ok(source_len) = u64::try_from(source.len()) else {
+        return false;
+    };
+    if witness.len != source_len {
+        return false;
+    }
+    if witness.xxh3 != 0 {
+        return xxhash_rust::xxh3::xxh3_64(source) == witness.xxh3;
+    }
+    crc32(source) == witness.crc32
+}
+
+fn remove_durability_sidecar_strict(sidecar_path: &Path) -> SearchResult<()> {
+    match fs::remove_file(sidecar_path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(SearchError::Io(error)),
+    }
+}
+
+/// Invalidate a `.fec` sidecar unless its own integrity-protected trailer
+/// witnesses the exact current source bytes.
+///
+/// Replacement and compaction publish a new generation before they can remove
+/// the old sidecar, so a crash can reopen with stale parity beside newer bytes.
+/// The full-file hash/length witness is generation-qualified in exactly the
+/// required sense: the compaction generation lives inside those bytes, hence a
+/// sidecar from any earlier generation cannot match. A writer open is the only
+/// legacy reopen path allowed to mutate the directory, so it fails closed when
+/// such a sidecar cannot be invalidated. Because this workspace intentionally
+/// has no repairer, a mismatch is treated as unusable rollback authority rather
+/// than preserved for reconstruction; reintroducing repair requires a separate
+/// provenance contract that can distinguish corruption from replacement.
+pub(super) fn invalidate_stale_durability_sidecar(
+    fsvi_path: &Path,
+    source: &[u8],
+) -> SearchResult<()> {
+    let sidecar_path = durability_sidecar_path(fsvi_path);
+    let witness = match read_durability_sidecar_witness(&sidecar_path) {
+        Ok(None) => return Ok(()),
+        Ok(Some(witness)) => witness,
+        Err(error @ SearchError::IndexCorrupted { .. }) => {
+            remove_durability_sidecar_strict(&sidecar_path)?;
+            tracing::warn!(
+                path = %sidecar_path.display(),
+                error = %error,
+                "invalid durability sidecar removed on writer reopen"
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+
+    if witness_matches_source(witness, source) {
+        return Ok(());
+    }
+    remove_durability_sidecar_strict(&sidecar_path)?;
+    tracing::warn!(
+        path = %sidecar_path.display(),
+        source_len = witness.len,
+        actual_len = source.len(),
+        "stale durability sidecar removed on writer reopen"
+    );
+    Ok(())
+}
+
 /// Drop the durability crate's `<fsvi>.fec` repair sidecar after the main
 /// file's bytes change (compaction, vacuum, `finish`, in-place tombstones).
 ///
@@ -524,9 +822,7 @@ pub fn sync_parent_directory(path: &Path) -> SearchResult<()> {
 /// compaction followed by `fsfs compact` dropped a merged record). The file
 /// owner drops it here; publishers re-protect after they finish writing.
 pub(super) fn remove_durability_sidecar(fsvi_path: &Path) {
-    let mut sidecar = fsvi_path.as_os_str().to_os_string();
-    sidecar.push(".fec");
-    let sidecar = PathBuf::from(sidecar);
+    let sidecar = durability_sidecar_path(fsvi_path);
     match fs::remove_file(&sidecar) {
         Ok(()) => tracing::debug!(
             path = %sidecar.display(),
