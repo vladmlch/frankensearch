@@ -146,7 +146,7 @@ fn fsvi_v2_empty_artifact_is_identity_bound_and_admissible() {
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn sealed_owner_survives_path_replacement_and_exact_reopen_rejects_new_bytes() {
     let directory = tempfile::tempdir().expect("private publication directory");
@@ -242,7 +242,7 @@ fn sealed_owner_survives_path_replacement_and_exact_reopen_rejects_new_bytes() {
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn sealed_owner_survives_in_place_same_size_path_rewrite() {
     let directory = tempfile::tempdir().expect("private publication directory");
@@ -309,7 +309,7 @@ fn sealed_owner_survives_in_place_same_size_path_rewrite() {
     ));
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn sealed_owner_survives_post_admission_hardlink_and_fresh_open_rejects_alias() {
     let directory = tempfile::tempdir().expect("private publication directory");
@@ -372,7 +372,7 @@ fn sealed_owner_survives_post_admission_hardlink_and_fresh_open_rejects_alias() 
     assert_eq!(observed_rows, expected_rows);
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn sealed_owner_survives_post_admission_wal_sidecar_and_fresh_open_rejects_it() {
     let directory = tempfile::tempdir().expect("private publication directory");
@@ -431,7 +431,7 @@ fn sealed_owner_survives_post_admission_wal_sidecar_and_fresh_open_rejects_it() 
     assert_eq!(observed_rows, expected_rows);
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn sealed_owner_survives_post_admission_symlink_substitution() {
     use std::os::unix::fs::symlink;
@@ -713,7 +713,7 @@ fn v2_owner_accepts_unicode_and_maximum_u16_document_ids() {
     assert!(ids.contains(unicode_id));
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 #[test]
 fn published_open_fails_closed_when_noatime_is_unsupported() {
     let binding = fsvi_v2_binding("v2-noatime-unsupported", 4, Quantization::F16, 26, 0x86);
@@ -725,7 +725,7 @@ fn published_open_fails_closed_when_noatime_is_unsupported() {
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn published_open_preserves_literal_bytes_metadata_directory_and_wal_absence() {
     let directory = tempfile::tempdir().expect("private publication directory");
@@ -774,7 +774,7 @@ fn published_open_preserves_literal_bytes_metadata_directory_and_wal_absence() {
     assert!(owner.published_wal_absent());
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn published_open_rejects_symlink_hardlink_and_nonregular_paths() {
     use std::os::unix::fs::symlink;
@@ -813,7 +813,7 @@ fn published_open_rejects_symlink_hardlink_and_nonregular_paths() {
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn stable_snapshot_detects_path_and_parent_replacement_after_read() {
     let path_directory = tempfile::tempdir().expect("private path-race directory");
@@ -891,7 +891,7 @@ fn reserved_record_flag_matrix_is_not_constructible_or_admissible() {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn published_open_rejects_every_wal_shape_without_mutating_it() {
     for shape in ["empty", "valid", "corrupt", "truncated"] {
@@ -983,7 +983,7 @@ fn published_open_rejects_every_wal_shape_without_mutating_it() {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn published_open_rejects_aliased_wal_entries_without_mutating_targets() {
     use std::os::unix::fs::symlink;
@@ -1068,5 +1068,281 @@ fn published_open_rejects_aliased_wal_entries_without_mutating_targets() {
             fs::read(&backing_path).expect("read alias backing after rejection"),
             backing_bytes_before
         );
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod darwin_noatime_acceptance {
+    use super::*;
+    use std::process::{Command, Output};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static APFS_IMAGE_LOCK: Mutex<()> = Mutex::new(());
+    static NEXT_APFS_FIXTURE: AtomicU64 = AtomicU64::new(0);
+    const SEEDED_ATIME_SECONDS: u64 = 1_700_000_123;
+    const SEEDED_ATIME_NANOSECONDS: u32 = 456_789_123;
+
+    struct ApfsImageMount {
+        mount_point: PathBuf,
+    }
+
+    impl ApfsImageMount {
+        fn attach(name: &str, mount_options: Option<&str>) -> Self {
+            let serial = NEXT_APFS_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "frankensearch-darwin-apfs-{name}-{}-{now}-{serial}",
+                std::process::id()
+            ));
+            fs::create_dir(&root).expect("create APFS image fixture directory");
+            let image_path = root.join("fixture.sparseimage");
+            let mount_point = root.join("mount");
+            fs::create_dir(&mount_point).expect("create APFS image mount point");
+
+            let create_output = Command::new("hdiutil")
+                .args([
+                    "create",
+                    "-size",
+                    "32m",
+                    "-fs",
+                    "APFS",
+                    "-type",
+                    "SPARSE",
+                    "-volname",
+                    "FsNoatime",
+                    "-quiet",
+                ])
+                .arg(&image_path)
+                .output()
+                .expect("run hdiutil create");
+            assert_command_success(&create_output, "hdiutil create APFS image");
+
+            let mut attach = Command::new("diskutil");
+            attach
+                .args(["image", "attach", "--nobrowse", "--mountPoint"])
+                .arg(&mount_point);
+            if let Some(options) = mount_options {
+                attach.args(["--mountOptions", options]);
+            }
+            attach.arg(&image_path);
+            let attach_output = attach.output().expect("run diskutil image attach");
+            assert_command_success(&attach_output, "diskutil attach APFS image");
+
+            Self { mount_point }
+        }
+
+        fn path(&self) -> &Path {
+            &self.mount_point
+        }
+    }
+
+    impl Drop for ApfsImageMount {
+        fn drop(&mut self) {
+            match Command::new("hdiutil")
+                .arg("detach")
+                .arg(&self.mount_point)
+                .output()
+            {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => eprintln!(
+                    "hdiutil detach {} failed: status {:?}; stdout {}; stderr {}",
+                    self.mount_point.display(),
+                    output.status.code(),
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+                Err(error) => eprintln!(
+                    "hdiutil detach {} could not start: {error}",
+                    self.mount_point.display()
+                ),
+            }
+        }
+    }
+
+    fn assert_command_success(output: &Output, action: &str) {
+        assert!(
+            output.status.success(),
+            "{action} failed: status {:?}; stdout {}; stderr {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn mount_flags(path: &Path) -> i64 {
+        let directory = fs::File::open(path).expect("open mounted APFS directory");
+        let stat = rustix::fs::fstatfs(&directory).expect("stat mounted APFS filesystem");
+        i64::from(stat.f_flags)
+    }
+
+    fn seeded_timestamp() -> SystemTime {
+        UNIX_EPOCH + Duration::new(SEEDED_ATIME_SECONDS, SEEDED_ATIME_NANOSECONDS)
+    }
+
+    fn seed_access_time(path: &Path) {
+        let file = OpenOptions::new()
+            .read(true)
+            .open(path)
+            .expect("open fixture to seed access time");
+        file.set_times(fs::FileTimes::new().set_accessed(seeded_timestamp()))
+            .expect("seed fixture access time");
+    }
+
+    fn assert_seeded_access_time(path: &Path) {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = fs::symlink_metadata(path).expect("read seeded fixture metadata");
+        assert_eq!(
+            metadata.atime(),
+            i64::try_from(SEEDED_ATIME_SECONDS).expect("seeded seconds fit i64"),
+            "access seconds changed at {}",
+            path.display()
+        );
+        assert_eq!(
+            metadata.atime_nsec(),
+            i64::from(SEEDED_ATIME_NANOSECONDS),
+            "access nanoseconds changed at {}",
+            path.display()
+        );
+    }
+
+    fn write_v2_fixture_at(path: &Path, binding: &FsviV2IdentityBinding) {
+        let mut writer = VectorIndex::create_v2(path, binding.clone()).expect("create v2 writer");
+        writer
+            .write_record("doc-beta", &[0.0, 1.0, 0.0, 0.0])
+            .expect("write beta");
+        writer
+            .write_record("doc-alpha", &[1.0, 0.0, 0.0, 0.0])
+            .expect("write alpha");
+        writer.finish().expect("finish v2 fixture");
+    }
+
+    fn write_wal_fixture(path: &Path) {
+        wal::append_wal_batch(
+            path,
+            &[wal::WalEntry {
+                doc_id: "wal-doc".to_owned(),
+                doc_id_hash: fnv1a_hash(b"wal-doc"),
+                embedding: vec![1.0, 0.0, 0.0, 0.0],
+            }],
+            4,
+            Quantization::F16,
+            0,
+            false,
+        )
+        .expect("write WAL fixture");
+    }
+
+    #[test]
+    fn macos_owners_noatime_apfs_preserves_seeded_atime_nanoseconds_for_fsvi_and_wal() {
+        let _serialization = APFS_IMAGE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mount = ApfsImageMount::attach("owners-noatime", Some("owners,noatime"));
+        let flags = mount_flags(mount.path());
+        assert_ne!(
+            flags & i64::from(libc::MNT_NOATIME),
+            0,
+            "the APFS acceptance mount must have MNT_NOATIME"
+        );
+        assert_eq!(
+            flags & i64::from(libc::MNT_IGNORE_OWNERSHIP),
+            0,
+            "the APFS acceptance mount must honor owners"
+        );
+
+        let fsvi_path = mount.path().join("snapshot.fsvi");
+        let binding = fsvi_v2_binding("darwin-noatime-v2", 4, Quantization::F16, 61, 0xb1);
+        write_v2_fixture_at(&fsvi_path, &binding);
+        let wal_path = mount.path().join("sidecar.fsvi.wal");
+        write_wal_fixture(&wal_path);
+        seed_access_time(&fsvi_path);
+        seed_access_time(&wal_path);
+        assert_seeded_access_time(&fsvi_path);
+        assert_seeded_access_time(&wal_path);
+
+        let owner = ValidatedFsviBytes::open_published(&fsvi_path, &binding)
+            .expect("admit FSVI on owners,noatime APFS");
+        assert_eq!(owner.record_count(), 2);
+        assert_seeded_access_time(&fsvi_path);
+
+        let (entries, generation, valid_len) =
+            wal::read_wal_noatime(&wal_path, 4, Quantization::F16)
+                .expect("read WAL on owners,noatime APFS");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(generation, 0);
+        assert!(valid_len > 0);
+        assert_seeded_access_time(&wal_path);
+
+        let strict = wal::inspect_wal_strict(&wal_path).expect("strictly inspect WAL");
+        assert!(matches!(strict, wal::StrictWalInspection::LegacyV1(_)));
+        assert_seeded_access_time(&fsvi_path);
+        assert_seeded_access_time(&wal_path);
+    }
+
+    #[test]
+    fn macos_ordinary_apfs_rejects_noatime_reads_before_touching_seeded_atime() {
+        let _serialization = APFS_IMAGE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mount = ApfsImageMount::attach("ordinary-apfs", Some("owners"));
+        let flags = mount_flags(mount.path());
+        assert_eq!(
+            flags & i64::from(libc::MNT_NOATIME),
+            0,
+            "the ordinary APFS acceptance mount must not have MNT_NOATIME"
+        );
+
+        let fsvi_path = mount.path().join("snapshot.fsvi");
+        let binding = fsvi_v2_binding("darwin-ordinary-v2", 4, Quantization::F16, 62, 0xb2);
+        write_v2_fixture_at(&fsvi_path, &binding);
+        let wal_path = mount.path().join("sidecar.fsvi.wal");
+        write_wal_fixture(&wal_path);
+        let observed_path = mount.path().join("observed.idx");
+        VectorIndex::create(&observed_path, "observe-model", 4)
+            .expect("create observed v1 fixture")
+            .finish()
+            .expect("finish observed v1 fixture");
+        seed_access_time(&fsvi_path);
+        seed_access_time(&wal_path);
+        seed_access_time(&observed_path);
+        assert_seeded_access_time(&fsvi_path);
+        assert_seeded_access_time(&wal_path);
+        assert_seeded_access_time(&observed_path);
+
+        assert_snapshot_rejection(
+            ValidatedFsviBytes::open_published(&fsvi_path, &binding),
+            FsviSnapshotRejectionReason::NoAtimeUnsupported,
+        );
+        assert_snapshot_rejection(
+            wal::read_wal_noatime(&wal_path, 4, Quantization::F16),
+            FsviSnapshotRejectionReason::NoAtimeUnsupported,
+        );
+        assert_snapshot_rejection(
+            wal::inspect_wal_strict(&wal_path),
+            FsviSnapshotRejectionReason::NoAtimeUnsupported,
+        );
+        let observation_error = crate::two_tier::observe_tier(&observed_path)
+            .expect_err("ordinary APFS observation must fail before reading");
+        assert!(matches!(
+            observation_error,
+            SearchError::InvalidConfig { ref field, .. }
+                if field == "two_tier.observe_tier_open"
+        ));
+
+        assert_seeded_access_time(&fsvi_path);
+        assert_seeded_access_time(&wal_path);
+        assert_seeded_access_time(&observed_path);
+
+        let mut mutable = VectorIndex::open(&observed_path)
+            .expect("ordinary mutable v1 open remains available without MNT_NOATIME");
+        mutable
+            .append("ordinary-v1-doc", &[1.0, 0.0, 0.0, 0.0])
+            .expect("ordinary mutable v1 WAL append");
+        drop(mutable);
     }
 }

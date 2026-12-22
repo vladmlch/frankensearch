@@ -1,12 +1,12 @@
 use std::fs::{self, OpenOptions};
-use std::io::{Seek, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use frankensearch_core::{SearchError, SearchResult};
 use half::f16;
 use tracing::{debug, warn};
 
-use crate::{Quantization, snapshot_parent_or_current};
+use crate::{FsviAdmissionError, Quantization, snapshot_parent_or_current};
 
 use super::{
     BATCH_MAGIC, WAL_HEADER_SIZE, WAL_MAGIC, WAL_VERSION, WalEntry, crc32_of, wal_corrupted,
@@ -32,6 +32,26 @@ pub(super) fn read_wal(
         return Ok((Vec::new(), 0, 0));
     }
     parse_wal_bytes(&data, expected_dimension, quantization, path)
+}
+
+pub(super) fn read_wal_noatime(
+    path: &Path,
+    expected_dimension: usize,
+    quantization: Quantization,
+) -> Result<(Vec<WalEntry>, u8, u64), FsviAdmissionError> {
+    if !path.exists() {
+        return Ok((Vec::new(), 0, 0));
+    }
+    let mut file = crate::open_readonly_noatime_nofollow(path)?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)
+        .map_err(|error| FsviAdmissionError::Index(SearchError::Io(error)))?;
+    if data.len() < WAL_HEADER_SIZE {
+        warn!(path = %path.display(), len = data.len(), "WAL file too small, ignoring");
+        return Ok((Vec::new(), 0, 0));
+    }
+    parse_wal_bytes(&data, expected_dimension, quantization, path)
+        .map_err(FsviAdmissionError::Index)
 }
 
 /// Load WAL entries for a WRITE-capable open, quarantining a torn header.

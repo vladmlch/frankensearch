@@ -1,5 +1,5 @@
 use std::fmt;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 use std::fs::OpenOptions;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -1006,7 +1006,37 @@ pub fn open_readonly_noatime_nofollow(path: &Path) -> Result<File, FsviAdmission
         })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(target_os = "macos")]
+pub fn open_readonly_noatime_nofollow(path: &Path) -> Result<File, FsviAdmissionError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|error| {
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                snapshot_rejected(
+                    FsviSnapshotRejectionReason::PathChangedDuringRead,
+                    "the FSVI path became a symbolic link while it was being opened",
+                )
+            } else {
+                FsviAdmissionError::Index(SearchError::Io(error))
+            }
+        })?;
+    let filesystem_stat = rustix::fs::fstatfs(&file)
+        .map_err(|error| FsviAdmissionError::Index(SearchError::Io(error.into())))?;
+    if (i64::from(filesystem_stat.f_flags) & i64::from(libc::MNT_NOATIME)) != 0 {
+        return Ok(file);
+    }
+    drop(file);
+    Err(snapshot_rejected(
+        FsviSnapshotRejectionReason::NoAtimeUnsupported,
+        "the containing filesystem is not mounted MNT_NOATIME; admission closed the descriptor before reading",
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 pub fn open_readonly_noatime_nofollow(_: &Path) -> Result<File, FsviAdmissionError> {
     Err(snapshot_rejected(
         FsviSnapshotRejectionReason::NoAtimeUnsupported,

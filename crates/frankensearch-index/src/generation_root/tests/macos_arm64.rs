@@ -114,59 +114,102 @@ pub(super) fn run_chflags(flag: &str, path: &Path) {
 }
 
 pub(super) fn fixture_root(label: &str) -> PathBuf {
+    fixture_root_in_pool(label, secure_fixture_base())
+}
+
+fn fixture_root_in_pool(label: &str, base: &Path) -> PathBuf {
     let slot = FIXTURE_SLOT_SERIAL.fetch_add(1, Ordering::Relaxed);
     assert!(
         slot < FIXTURE_SLOT_COUNT,
         "the retained APFS fixture-slot pool must cover every test root"
     );
-    let slot_path = secure_fixture_base().join(format!("slot-{slot:03}"));
+    let slot_path = base.join(format!("slot-{slot:03}"));
     fixture_root_under(&slot_path, label)
 }
 
 fn secure_fixture_base() -> &'static Path {
     FIXTURE_BASE
         .get_or_init(|| {
-            let private_tmp = std::env::temp_dir()
+            let configured = std::env::var_os("FRANKENSEARCH_MACOS_APFS_FIXTURE_DIR")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    let output = Command::new("/usr/bin/getconf")
+                        .arg("DARWIN_USER_TEMP_DIR")
+                        .output()
+                        .expect("the ordinary APFS route requires /usr/bin/getconf");
+                    assert!(
+                        output.status.success(),
+                        "getconf DARWIN_USER_TEMP_DIR failed: status={:?}, stderr={}",
+                        output.status.code(),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    let route = String::from_utf8(output.stdout)
+                        .expect("getconf DARWIN_USER_TEMP_DIR should return UTF-8");
+                    let route = route.trim();
+                    (!route.is_empty()).then(|| PathBuf::from(route))
+                })
+                .expect("getconf must locate the ordinary macOS APFS temporary route");
+            fs::create_dir_all(&configured)
+                .expect("the ordinary macOS APFS temporary route should be creatable");
+            let private_tmp = configured
                 .canonicalize()
-                .expect("the process-private macOS temporary route must canonicalize");
-            assert!(
-                private_tmp.is_absolute(),
-                "the canonical macOS temporary route must be absolute"
+                .expect("the ordinary macOS APFS temporary route must canonicalize");
+            let base = create_secure_fixture_base(&private_tmp);
+            let filesystem = rustix::fs::statfs(&base)
+                .expect("the ordinary APFS fixture filesystem should stat");
+            let flags = i64::from(filesystem.f_flags);
+            assert_eq!(
+                flags & i64::from(libc::MNT_NOATIME),
+                0,
+                "the ordinary APFS fixture filesystem must not be mounted MNT_NOATIME"
             );
-            let epoch_nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_nanos());
-            for attempt in 0_u64..64 {
-                let candidate = private_tmp.join(format!(
-                    "frankensearch-generation-root-tests-{}-{epoch_nanos}-{attempt}",
-                    std::process::id()
-                ));
-                match DirBuilder::new().mode(0o700).create(&candidate) {
-                    Ok(()) => {
-                        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700))
-                            .expect("persistent APFS fixture base mode should be settable");
-                        set_empty_acl(&candidate);
-                        for slot in 0..FIXTURE_SLOT_COUNT {
-                            let slot_path = candidate.join(format!("slot-{slot:03}"));
-                            DirBuilder::new()
-                                .mode(0o700)
-                                .create(&slot_path)
-                                .expect("each retained APFS fixture slot should be creatable");
-                            fs::set_permissions(&slot_path, fs::Permissions::from_mode(0o700))
-                                .expect("each retained APFS fixture slot mode should be private");
-                            set_empty_acl(&slot_path);
-                        }
-                        return candidate;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => {
-                        panic!("failed to create retained APFS fixture base: {error}");
-                    }
-                }
-            }
-            panic!("failed to allocate a retained process APFS fixture base");
+            assert_eq!(
+                flags & i64::from(libc::MNT_IGNORE_OWNERSHIP),
+                0,
+                "the ordinary APFS fixture filesystem must honor owners"
+            );
+            base
         })
         .as_path()
+}
+
+fn create_secure_fixture_base(private_tmp: &Path) -> PathBuf {
+    assert!(
+        private_tmp.is_absolute(),
+        "the canonical macOS temporary route must be absolute"
+    );
+    let epoch_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    for attempt in 0_u64..64 {
+        let candidate = private_tmp.join(format!(
+            "frankensearch-generation-root-tests-{}-{epoch_nanos}-{attempt}",
+            std::process::id()
+        ));
+        match DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => {
+                fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700))
+                    .expect("persistent APFS fixture base mode should be settable");
+                set_empty_acl(&candidate);
+                for slot in 0..FIXTURE_SLOT_COUNT {
+                    let slot_path = candidate.join(format!("slot-{slot:03}"));
+                    DirBuilder::new()
+                        .mode(0o700)
+                        .create(&slot_path)
+                        .expect("each retained APFS fixture slot should be creatable");
+                    fs::set_permissions(&slot_path, fs::Permissions::from_mode(0o700))
+                        .expect("each retained APFS fixture slot mode should be private");
+                    set_empty_acl(&slot_path);
+                }
+                return candidate;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                panic!("failed to create retained APFS fixture base: {error}");
+            }
+        }
+    }
+    panic!("failed to allocate a retained process APFS fixture base");
 }
 
 fn fixture_root_under(base: &Path, label: &str) -> PathBuf {
@@ -342,7 +385,13 @@ pub(super) fn mapped_control_file(parent: &Path, name: &str) -> (PathBuf, crate:
         .expect("mapped APFS control fixture should use the control mode");
     set_empty_acl(&path);
     let mapping = crate::VectorIndex::open(&path)
-        .expect("mapped APFS control fixture should retain a shared writable mapping");
+        .expect("mapped APFS control fixture should retain a writable mapping");
+    if let Some(crate::FsviMapLock::Exclusive { file, .. }) = mapping.map_lock.as_ref() {
+        file.unlock()
+            .expect("the uncooperative pre-held APFS mapping should leave the flock domain");
+    } else {
+        panic!("legacy VectorIndex::open must retain the exclusive mapping guard");
+    }
     (path, mapping)
 }
 

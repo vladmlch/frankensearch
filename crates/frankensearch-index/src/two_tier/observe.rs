@@ -89,16 +89,39 @@ impl FsviV1Observation {
 /// Open one tier artifact strictly read-only, preserving atime when the
 /// platform allows.
 ///
-/// Prefers the crate's `O_NOATIME | O_NOFOLLOW | O_CLOEXEC` opener (the same
-/// one exact v2 admission uses). Where that is denied or unsupported (non-
-/// owner files, non-Linux targets, symlinked finals) this falls back to an
+/// Prefers the crate's no-atime/no-follow opener (the same one exact v2
+/// admission uses). macOS fails closed when the mount lacks `MNT_NOATIME`.
+/// Elsewhere, where that open is denied or unsupported, this falls back to an
 /// ordinary read-only [`fs::File::open`], whose only observable effects are
 /// a possible atime update and symlink traversal — never weaker than
 /// `VectorIndex::inspect`'s unconditional ordinary open, and never
 /// write-capable.
+#[cfg(target_os = "macos")]
+fn open_tier_readonly(path: &Path) -> SearchResult<fs::File> {
+    crate::open_readonly_noatime_nofollow(path)
+        .map_err(|error| admission_error_as_search(error, "two_tier.observe_tier_open", path))
+}
+
+#[cfg(not(target_os = "macos"))]
 fn open_tier_readonly(path: &Path) -> SearchResult<fs::File> {
     crate::open_readonly_noatime_nofollow(path)
         .or_else(|_| fs::File::open(path).map_err(SearchError::Io))
+}
+
+#[cfg(target_os = "macos")]
+fn admission_error_as_search(
+    error: crate::FsviAdmissionError,
+    field: &str,
+    path: &Path,
+) -> SearchError {
+    match error {
+        crate::FsviAdmissionError::Index(error) => error,
+        other => SearchError::InvalidConfig {
+            field: field.to_owned(),
+            value: path.display().to_string(),
+            reason: other.to_string(),
+        },
+    }
 }
 
 /// Classify one on-disk FSVI tier artifact without writes.
@@ -107,12 +130,13 @@ fn open_tier_readonly(path: &Path) -> SearchResult<fs::File> {
 /// writable open or mapping occurs — bytes, directory entries, sizes, and
 /// mtimes are invariant across the call.
 ///
-/// The one deliberate non-guarantee is access metadata (r3 claim precision,
-/// audits #8366/#8367): the preferred opener is the no-atime/no-follow fast
-/// path (`O_NOATIME | O_NOFOLLOW | O_CLOEXEC`), but where that open is
-/// denied or unsupported the documented fallback is an ordinary read-only
-/// `File::open` — and the v1 WAL sidecar is read via `wal::read_wal`'s
-/// ordinary open — either of which may update atime and follow symlinks.
+/// Access metadata is platform-dependent (r3 claim precision, audits
+/// #8366/#8367): macOS requires `MNT_NOATIME` on the open artifact and WAL
+/// descriptors and fails closed before reading when it is absent. Elsewhere,
+/// where the no-atime open is denied or unsupported, the documented fallback
+/// is an ordinary read-only `File::open` — and the v1 WAL sidecar is read via
+/// `wal::read_wal`'s ordinary open — either of which may update atime and
+/// follow symlinks.
 ///
 /// Contrast with the two open paths this deliberately is not:
 /// - [`VectorIndex::open`](crate::VectorIndex::open) (v1) opens WRITE-capable, deletes a stale WAL
@@ -203,6 +227,25 @@ pub fn observe_tier(path: &Path) -> SearchResult<FsviTierObservation> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn read_observed_wal(
+    path: &Path,
+    expected_dimension: usize,
+    quantization: crate::Quantization,
+) -> SearchResult<(Vec<crate::wal::WalEntry>, u8, u64)> {
+    crate::wal::read_wal_noatime(path, expected_dimension, quantization)
+        .map_err(|error| admission_error_as_search(error, "two_tier.observe_wal_open", path))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_observed_wal(
+    path: &Path,
+    expected_dimension: usize,
+    quantization: crate::Quantization,
+) -> SearchResult<(Vec<crate::wal::WalEntry>, u8, u64)> {
+    crate::wal::read_wal(path, expected_dimension, quantization)
+}
+
 /// Read-only WAL observation for a v1 tier: same parser and same staleness
 /// predicate as `VectorIndex::open`, minus the deletion/truncation side
 /// effects.
@@ -210,7 +253,7 @@ fn observe_v1_wal(path: &Path, metadata: &VectorMetadata) -> SearchResult<FsviV1
     let wal_path = crate::wal::wal_path_for(path);
     let wal_sidecar_present = wal_path.exists();
     let (entries, wal_compaction_gen, valid_len) =
-        crate::wal::read_wal(&wal_path, metadata.dimension, metadata.quantization)?;
+        read_observed_wal(&wal_path, metadata.dimension, metadata.quantization)?;
     // Staleness predicate mirrored from `VectorIndex::open` (the single
     // other consumer of `read_wal`'s generation output). A stale sidecar's
     // entries belong to a dead generation: they are not counted as retained

@@ -120,8 +120,20 @@ pub use fsvi::{
     next_generation, next_publication_nonce,
 };
 
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
+pub(crate) use fsvi::FsviMapLock;
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
+pub(crate) use fsvi::PublishedFsviPathSnapshot;
 #[cfg(any(feature = "ann", test))]
 pub(crate) use fsvi::SHA256_BYTES;
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+pub(crate) use fsvi::StableFileIdentity;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use fsvi::VectorIndexData;
 #[cfg(all(test, unix))]
@@ -145,5 +157,3 @@ pub(crate) use fsvi::{
     f16_destination_reservation_failure_is_pending, fail_next_f16_destination_reservation,
     parse_complete_space_identity, reserve_f16_destination, validate_header_string,
 };
-#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
-pub(crate) use fsvi::{FsviMapLock, PublishedFsviPathSnapshot, StableFileIdentity};

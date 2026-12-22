@@ -28,13 +28,21 @@ pub use codec::{
 #[cfg(test)]
 pub use header::parse_complete_space_identity;
 pub use header::{parse_header, parse_v2_header, read_exact_index_bytes, validate_v2_header_size};
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
+pub use owner::PublishedFsviPathSnapshot;
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
-pub use owner::{PublishedFsviPathSnapshot, StableFileIdentity};
+pub use owner::StableFileIdentity;
 pub use owner::{
     open_readonly_noatime_nofollow, snapshot_parent_or_current, snapshot_rejected,
     stable_file_identity, validate_single_link_regular_file,
 };
-#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
 pub use types::FsviMapLock;
 #[cfg(any(feature = "ann", test))]
 pub use types::SHA256_BYTES;

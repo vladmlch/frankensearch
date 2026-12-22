@@ -50,6 +50,14 @@ pub(crate) fn read_wal(
     io::read_wal(path, expected_dimension, quantization)
 }
 
+pub(crate) fn read_wal_noatime(
+    path: &Path,
+    expected_dimension: usize,
+    quantization: Quantization,
+) -> Result<(Vec<WalEntry>, u8, u64), crate::FsviAdmissionError> {
+    io::read_wal_noatime(path, expected_dimension, quantization)
+}
+
 pub(crate) fn read_wal_recovering_torn_header(
     path: &Path,
     expected_dimension: usize,

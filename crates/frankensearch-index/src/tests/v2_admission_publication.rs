@@ -316,7 +316,7 @@ fn fsvi_v2_content_mutation_matrix_fails_admission() {
     fs::write(&unaligned_path, unaligned).expect("write unaligned vector slab");
     assert_owned_admission_corrupted(&unaligned_path, &expected);
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     {
         let wal_path = wal::wal_path_for(&source_path);
         fs::write(&wal_path, b"live-sidecar").expect("write live WAL sidecar");
@@ -555,7 +555,7 @@ fn fsvi_v2_writer_refuses_to_publish_beside_an_existing_wal() {
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn completed_sibling_publication_uses_sealed_bytes_and_preserves_evidence() {
     let directory = tempfile::tempdir().expect("private publication directory");
@@ -616,7 +616,7 @@ fn completed_sibling_publication_uses_sealed_bytes_and_preserves_evidence() {
     assert_eq!(hits[0].doc_id, "doc-alpha");
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn completed_sibling_alias_path_is_rejected_without_touching_evidence() {
     let directory = tempfile::tempdir().expect("private publication directory");
@@ -659,7 +659,7 @@ fn completed_sibling_alias_path_is_rejected_without_touching_evidence() {
     assert_eq!(reopened.witness().whole_image_sha256, expected_digest);
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn completed_sibling_cannot_alias_destination_wal_path() {
     let directory = tempfile::tempdir().expect("private publication directory");
@@ -713,7 +713,7 @@ fn completed_sibling_cannot_alias_destination_wal_path() {
     assert_eq!(directory_entry_names(directory.path()), entries_before);
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn rejected_completed_sibling_leaves_old_main_and_wal_untouched() {
     let directory = tempfile::tempdir().expect("private publication directory");
@@ -798,7 +798,7 @@ fn rejected_completed_sibling_leaves_old_main_and_wal_untouched() {
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn pre_replace_failure_leaves_old_generation_and_completed_evidence_untouched() {
     let directory = tempfile::tempdir().expect("private publication directory");
@@ -857,7 +857,7 @@ fn pre_replace_failure_leaves_old_generation_and_completed_evidence_untouched() 
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn corrupt_durable_temp_is_rejected_before_old_generation_is_touched() {
     let directory = tempfile::tempdir().expect("private publication directory");
@@ -924,7 +924,7 @@ fn corrupt_durable_temp_is_rejected_before_old_generation_is_touched() {
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn post_main_sync_failure_leaves_v2_plus_wal_fail_closed() {
     let directory = tempfile::tempdir().expect("private publication directory");
@@ -992,7 +992,7 @@ fn post_main_sync_failure_leaves_v2_plus_wal_fail_closed() {
     ));
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn post_wal_sync_failure_leaves_exact_admissible_v2_generation() {
     let directory = tempfile::tempdir().expect("private publication directory");
@@ -1057,7 +1057,7 @@ fn post_wal_sync_failure_leaves_exact_admissible_v2_generation() {
     assert_eq!(reopened.witness(), &completed_witness);
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 #[test]
 fn completed_sibling_publication_is_typed_and_non_mutating_without_noatime() {
     let directory = tempfile::tempdir().expect("private publication directory");

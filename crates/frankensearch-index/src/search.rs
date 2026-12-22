@@ -4,8 +4,8 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::OnceLock;
 
-use frankensearch_core::{SearchError, SearchResult, VectorHit};
 use frankensearch_core::config::ZeroSignalReason;
+use frankensearch_core::{SearchError, SearchResult, VectorHit};
 
 mod quantized_two_pass;
 mod scans;
