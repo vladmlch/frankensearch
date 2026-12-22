@@ -486,7 +486,17 @@ pub(super) fn append_wal_batch(
                 // way the dirent needs the same parent sync as a fresh create.
                 created_fresh = true;
             } else {
-                let (_, _, valid_len) = read_wal(wal_path, dimension, quantization)?;
+                let (_, existing_generation, valid_len) =
+                    read_wal(wal_path, dimension, quantization)?;
+                if existing_generation != compaction_gen {
+                    return Err(SearchError::InvalidConfig {
+                        field: "wal.compaction_gen".to_owned(),
+                        value: wal_path.display().to_string(),
+                        reason: format!(
+                            "existing WAL generation {existing_generation} does not match the requesting generation {compaction_gen}; refusing to append across an index replacement"
+                        ),
+                    });
+                }
                 if valid_len < existing_len {
                     warn!(
                         path = %wal_path.display(),

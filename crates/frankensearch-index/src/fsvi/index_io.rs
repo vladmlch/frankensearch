@@ -16,7 +16,8 @@ use crate::warmup::{self, WarmUpConfig, WarmUpStrategy};
 use super::codec::sync_parent_directory;
 use super::codec::{
     fnv1a_hash, index_corrupted, is_tombstoned_flags, map_lock_error, next_generation,
-    remove_durability_sidecar, reserve_f16_destination, temporary_output_path, validate_header_string,
+    remove_durability_sidecar, reserve_f16_destination, temporary_output_path,
+    validate_header_string,
 };
 use super::header::{parse_header, parse_v2_header, read_header_for_inspection};
 use super::mutations::VectorIndexWriter;
@@ -27,6 +28,31 @@ use super::types::{
     FsviV2IdentityMetadata, Quantization, RECORD_SIZE_BYTES, RecordEntry, VectorIndex,
     VectorIndexData, VectorMetadata,
 };
+
+pub(super) enum WalSidecarRewriteFailure {
+    Unpublished(SearchError),
+    Published(SearchError),
+}
+
+impl WalSidecarRewriteFailure {
+    fn unpublished(error: impl Into<SearchError>) -> Self {
+        Self::Unpublished(error.into())
+    }
+
+    fn published(error: impl Into<SearchError>) -> Self {
+        Self::Published(error.into())
+    }
+
+    pub(super) const fn publication_committed(&self) -> bool {
+        matches!(self, Self::Published(_))
+    }
+
+    pub(super) fn into_error(self) -> SearchError {
+        match self {
+            Self::Unpublished(error) | Self::Published(error) => error,
+        }
+    }
+}
 
 impl VectorIndex {
     /// Inspect an FSVI header without adopting, relabeling, or mutating it.
@@ -497,11 +523,13 @@ impl VectorIndex {
         }
         remove_durability_sidecar(path);
         #[cfg(unix)]
-        sync_parent_directory(path)?;
+        let mut post_publication_error = sync_parent_directory(path).err();
+        #[cfg(not(unix))]
+        let post_publication_error: Option<SearchError> = None;
 
-        // The stale sidecar is already invalid (generation mismatch); remove
-        // it so a healthy install leaves no residue. On failure, open() below
-        // and every future open reject and clean it anyway.
+        // The rename has already made the replacement visible. A parent-sync
+        // failure cannot roll that publication back, so finish the ownership
+        // cleanup and validation before reporting the durability error.
         let wal_path = wal::wal_path_for(path);
         if let Err(error) = wal::remove_wal(&wal_path) {
             tracing::warn!(
@@ -512,9 +540,17 @@ impl VectorIndex {
             );
         } else {
             #[cfg(unix)]
-            sync_parent_directory(&wal_path)?;
+            if let Err(error) = sync_parent_directory(&wal_path) {
+                if post_publication_error.is_none() {
+                    post_publication_error = Some(error);
+                }
+            }
         }
-        Self::open(path)
+        let installed = Self::open(path)?;
+        if let Some(error) = post_publication_error {
+            return Err(error);
+        }
+        Ok(installed)
     }
 
     /// Read the on-disk compaction generation of a published FSVI without
@@ -1115,16 +1151,20 @@ impl VectorIndex {
             .map_err(SearchError::Io)
     }
 
-    pub(super) fn rewrite_wal_sidecar(&self) -> SearchResult<()> {
-        self.ensure_legacy_mutation_format("rewrite_wal_sidecar")?;
+    pub(super) fn rewrite_wal_sidecar(&self) -> Result<(), WalSidecarRewriteFailure> {
+        self.ensure_legacy_mutation_format("rewrite_wal_sidecar")
+            .map_err(WalSidecarRewriteFailure::unpublished)?;
         let wal_path = wal::wal_path_for(&self.path);
         if self.wal_entries.is_empty() {
-            wal::remove_wal(&wal_path)?;
+            wal::remove_wal(&wal_path).map_err(WalSidecarRewriteFailure::unpublished)?;
             // Durable removal needs the dirent update persisted: without the
             // parent sync a crash can resurrect the removed sidecar, whose
-            // stale entries would replay over the post-delete state.
+            // stale entries would replay over the post-delete state. The removal
+            // itself is already visible, though, so this failure owns the new state.
             #[cfg(unix)]
-            sync_parent_directory(&wal_path)?;
+            if let Err(error) = sync_parent_directory(&wal_path) {
+                return Err(WalSidecarRewriteFailure::published(error));
+            }
             return Ok(());
         }
 
@@ -1142,25 +1182,29 @@ impl VectorIndex {
             self.wal_config.fsync_on_write,
         ) {
             let _ = fs::remove_file(&tmp_path);
-            return Err(e);
+            return Err(WalSidecarRewriteFailure::unpublished(e));
         }
 
         match fs::rename(&tmp_path, &wal_path) {
             Ok(()) => {
                 #[cfg(unix)]
-                sync_parent_directory(&wal_path)?;
+                if let Err(error) = sync_parent_directory(&wal_path) {
+                    return Err(WalSidecarRewriteFailure::published(error));
+                }
                 Ok(())
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                wal::remove_wal(&wal_path)?;
-                fs::rename(&tmp_path, &wal_path)?;
+                wal::remove_wal(&wal_path).map_err(WalSidecarRewriteFailure::unpublished)?;
+                fs::rename(&tmp_path, &wal_path).map_err(WalSidecarRewriteFailure::published)?;
                 #[cfg(unix)]
-                sync_parent_directory(&wal_path)?;
+                if let Err(error) = sync_parent_directory(&wal_path) {
+                    return Err(WalSidecarRewriteFailure::published(error));
+                }
                 Ok(())
             }
             Err(error) => {
                 let _ = wal::remove_wal(&tmp_path);
-                Err(error.into())
+                Err(WalSidecarRewriteFailure::unpublished(error))
             }
         }
     }

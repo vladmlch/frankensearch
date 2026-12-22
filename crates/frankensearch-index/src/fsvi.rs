@@ -15,6 +15,8 @@ pub use types::{
     FsviV2IdentityMetadata, FsviV2Witness, Quantization, VacuumStats, VectorIndex, VectorMetadata,
 };
 
+#[cfg(all(test, unix))]
+pub use codec::fail_next_parent_directory_sync;
 #[cfg(unix)]
 pub use codec::sync_parent_directory;
 #[cfg(test)]

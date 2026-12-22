@@ -124,6 +124,8 @@ pub use fsvi::{
 pub(crate) use fsvi::SHA256_BYTES;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use fsvi::VectorIndexData;
+#[cfg(all(test, unix))]
+pub(crate) use fsvi::fail_next_parent_directory_sync;
 #[cfg(unix)]
 pub(crate) use fsvi::sync_parent_directory;
 pub(crate) use fsvi::{

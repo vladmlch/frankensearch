@@ -107,30 +107,57 @@ impl VectorIndex {
         };
 
         // 3. Rewrite WAL sidecar once if anything was removed.
+        let mut post_publication_error = None;
         if wal_changed {
             if let Err(err) = self.rewrite_wal_sidecar() {
-                self.wal_entries = prev_wal;
-                // Rollback main index modifications
-                for (candidate, original_flags) in modified_main_entries {
-                    if let Err(rollback_err) = self.set_record_flags(candidate, original_flags) {
-                        tracing::error!(
-                            error = %rollback_err,
-                            candidate,
-                            "failed to rollback main index flag during soft_delete_batch failure"
-                        );
+                if err.publication_committed() {
+                    // The rename/unlink already made the filtered state visible. Rolling
+                    // memory back here would make this handle older than the sidecar it
+                    // owns; finish ownership maintenance before reporting durability.
+                    let error = err.into_error();
+                    tracing::error!(
+                        error = %error,
+                        "WAL sidecar rewrite published but its parent-directory sync failed"
+                    );
+                    post_publication_error = Some(error);
+                } else {
+                    let err = err.into_error();
+                    self.wal_entries = prev_wal;
+                    // Rollback main index modifications
+                    for (candidate, original_flags) in modified_main_entries {
+                        if let Err(rollback_err) = self.set_record_flags(candidate, original_flags)
+                        {
+                            tracing::error!(
+                                error = %rollback_err,
+                                candidate,
+                                "failed to rollback main index flag during soft_delete_batch failure"
+                            );
+                        }
                     }
+                    tracing::error!(
+                        error = %err,
+                        "failed to rewrite WAL sidecar during batch delete"
+                    );
+                    return Err(err);
                 }
-                tracing::error!(
-                    error = %err,
-                    "failed to rewrite WAL sidecar during batch delete"
-                );
-                return Err(err);
             }
         }
 
         if !modified_main_entries.is_empty() {
-            self.touch_main_file()?;
+            if let Err(error) = self.touch_main_file() {
+                if post_publication_error.is_none() {
+                    post_publication_error = Some(error);
+                } else {
+                    tracing::warn!(
+                        error = %error,
+                        "failed to refresh the FSVI timestamp after a published delete"
+                    );
+                }
+            }
             remove_durability_sidecar(&self.path);
+        }
+        if let Some(error) = post_publication_error {
+            return Err(error);
         }
 
         Ok(deleted)
@@ -396,7 +423,7 @@ impl VectorIndex {
                 tracing::warn!(
                     target: "frankensearch.index",
                     path = %self.path.display(),
-                    error = %err,
+                    error = %err.into_error(),
                     "post-append WAL sidecar compaction failed; superseded \
                      duplicates remain until the next rewrite"
                 );
@@ -715,6 +742,7 @@ impl VectorIndex {
 
         // Helper: perform all I/O into tmp_path, rename atomically, and reload.
         // If anything fails after the temp file is created, we clean it up.
+        let mut post_publication_error: Option<SearchError> = None;
         let result = (|| -> SearchResult<()> {
             let mut file = OpenOptions::new()
                 .create(true)
@@ -800,8 +828,13 @@ impl VectorIndex {
 
             file.sync_all()?;
             fs::rename(&tmp_path, &self.path)?;
+            // The rename owns the visible generation. A parent-sync failure is
+            // a durability error, but it cannot roll publication back; retain it
+            // and adopt the rewritten bytes in memory before returning that error.
             #[cfg(unix)]
-            sync_parent_directory(&self.path)?;
+            if let Err(error) = sync_parent_directory(&self.path) {
+                post_publication_error = Some(error);
+            }
             remove_durability_sidecar(&self.path);
             Ok(())
         })();
@@ -864,6 +897,9 @@ impl VectorIndex {
         self.vectors_i8 = OnceLock::new();
         self.vectors_nibbles = OnceLock::new();
 
+        if let Some(error) = post_publication_error {
+            return Err(error);
+        }
         Ok(())
     }
 }

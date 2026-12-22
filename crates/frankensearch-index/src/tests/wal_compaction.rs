@@ -324,7 +324,10 @@ fn install_replacement_with_carried_generation_supersedes_stale_wal() {
 
     let installed = VectorIndex::install_replacement(&path, &replacement_path)
         .expect("carried-generation replacement installs");
-    assert!(!fec_path.exists(), "replacement must invalidate old FEC bytes");
+    assert!(
+        !fec_path.exists(),
+        "replacement must invalidate old FEC bytes"
+    );
     assert_eq!(installed.record_count(), 1);
     assert_eq!(
         installed.wal_record_count(),
@@ -344,6 +347,186 @@ fn install_replacement_with_carried_generation_supersedes_stale_wal() {
     );
 
     std::fs::remove_file(&path).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn install_replacement_post_rename_sync_failure_still_owns_published_cleanup() {
+    let path = temp_index_path("install-post-rename-sync-failure");
+    let mut writer = VectorIndex::create(&path, "old", 4).expect("writer");
+    writer
+        .write_record("main-old", &[1.0, 0.0, 0.0, 0.0])
+        .expect("write old main");
+    writer.finish().expect("finish old main");
+    let mut old = VectorIndex::open(&path).expect("open old generation");
+    old.append("wal-old", &[0.0, 1.0, 0.0, 0.0])
+        .expect("append old WAL");
+    drop(old);
+
+    let replacement_path = path.with_extension("replacement");
+    let destination_gen =
+        VectorIndex::peek_compaction_gen(&path).expect("peek destination generation");
+    let mut replacement_writer = VectorIndex::create(&replacement_path, "new", 4)
+        .expect("replacement writer")
+        .with_generation(next_generation(destination_gen));
+    replacement_writer
+        .write_record("main-new", &[0.0, 0.0, 1.0, 0.0])
+        .expect("write replacement record");
+    replacement_writer.finish().expect("finish replacement");
+
+    fail_next_parent_directory_sync();
+    let error = VectorIndex::install_replacement(&path, &replacement_path)
+        .expect_err("the injected post-rename parent sync failure must be reported");
+    assert!(
+        error
+            .to_string()
+            .contains("injected parent directory sync failure"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        !wal::wal_path_for(&path).exists(),
+        "publication ownership must finish stale-WAL cleanup even when the first parent sync fails"
+    );
+
+    let reopened = VectorIndex::open_read_only(&path).expect("reopen published replacement");
+    assert_eq!(reopened.record_count(), 1);
+    assert_eq!(reopened.wal_record_count(), 0);
+    assert!(
+        reopened
+            .live_doc_ids()
+            .expect("live ids")
+            .contains("main-new")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn soft_delete_post_rename_sync_failure_keeps_published_wal_state() {
+    let path = temp_index_path("soft-delete-post-rename-sync-failure");
+    let mut writer = VectorIndex::create(&path, "test", 4).expect("writer");
+    writer
+        .write_record("main", &[1.0, 0.0, 0.0, 0.0])
+        .expect("write main");
+    writer.finish().expect("finish");
+    let mut index = VectorIndex::open(&path).expect("open");
+    index
+        .append("wal-a", &[0.0, 1.0, 0.0, 0.0])
+        .expect("append first WAL entry");
+    index
+        .append("wal-b", &[0.0, 0.0, 1.0, 0.0])
+        .expect("append second WAL entry");
+    let config = WalConfig {
+        fsync_on_write: false,
+        ..WalConfig::default()
+    };
+    index.set_wal_config(config);
+
+    fail_next_parent_directory_sync();
+    let error = index
+        .soft_delete("wal-b")
+        .expect_err("the post-rename parent sync failure must be reported");
+    assert!(
+        error
+            .to_string()
+            .contains("injected parent directory sync failure"),
+        "unexpected error: {error}"
+    );
+    let resident: Vec<&str> = index.wal_records().map(|(doc_id, _)| doc_id).collect();
+    assert_eq!(
+        resident,
+        vec!["wal-a"],
+        "the visible rename owns the filtered state; memory must not roll it back"
+    );
+    drop(index);
+
+    let reopened = VectorIndex::open_read_only(&path).expect("reopen after sync failure");
+    let resident: Vec<&str> = reopened.wal_records().map(|(doc_id, _)| doc_id).collect();
+    assert_eq!(resident, vec!["wal-a"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn soft_delete_emptying_wal_post_unlink_sync_failure_keeps_empty_state() {
+    let path = temp_index_path("soft-delete-empty-wal-sync-failure");
+    let mut writer = VectorIndex::create(&path, "test", 4).expect("writer");
+    writer
+        .write_record("main", &[1.0, 0.0, 0.0, 0.0])
+        .expect("write main");
+    writer.finish().expect("finish");
+    let mut index = VectorIndex::open(&path).expect("open");
+    index
+        .append("wal-only", &[0.0, 1.0, 0.0, 0.0])
+        .expect("append sole WAL entry");
+
+    fail_next_parent_directory_sync();
+    let error = index
+        .soft_delete("wal-only")
+        .expect_err("the post-unlink parent sync failure must be reported");
+    assert!(
+        error
+            .to_string()
+            .contains("injected parent directory sync failure"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        index.wal_record_count(),
+        0,
+        "unlinking the sidecar publishes the empty state even when durability fails"
+    );
+    drop(index);
+
+    let reopened = VectorIndex::open_read_only(&path).expect("reopen after unlink sync failure");
+    assert_eq!(reopened.wal_record_count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn compaction_post_rename_sync_failure_adopts_published_generation() {
+    let path = temp_index_path("compact-post-rename-sync-failure");
+    let mut writer = VectorIndex::create(&path, "test", 4).expect("writer");
+    writer
+        .write_record("main", &[1.0, 0.0, 0.0, 0.0])
+        .expect("write main");
+    writer.finish().expect("finish");
+    let mut index = VectorIndex::open(&path).expect("open");
+    index
+        .append("wal-merged", &[0.0, 1.0, 0.0, 0.0])
+        .expect("append WAL entry");
+    let generation_before = index.metadata.compaction_gen;
+
+    fail_next_parent_directory_sync();
+    let error = index
+        .compact()
+        .expect_err("the post-rename parent sync failure must be reported");
+    assert!(
+        error
+            .to_string()
+            .contains("injected parent directory sync failure"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        index.metadata.compaction_gen,
+        next_generation(generation_before),
+        "the live handle must adopt the generation the rename already published"
+    );
+    assert_eq!(index.wal_record_count(), 0);
+    assert!(
+        index
+            .live_doc_ids()
+            .expect("live ids")
+            .contains("wal-merged"),
+        "the merged WAL record must remain visible in the adopted generation"
+    );
+    drop(index);
+
+    let reopened = VectorIndex::open_read_only(&path).expect("reopen compacted generation");
+    assert_eq!(reopened.wal_record_count(), 0);
+    assert!(
+        reopened
+            .live_doc_ids()
+            .expect("live ids")
+            .contains("wal-merged")
+    );
 }
 
 #[test]

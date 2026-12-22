@@ -105,6 +105,63 @@ fn roundtrip_multiple_batches() {
 }
 
 #[test]
+fn append_rejects_mismatched_generation_without_touching_existing_wal() {
+    let path = temp_wal_path("generation-qualified-append");
+    let dim = 4;
+
+    append_wal_batch(
+        &path,
+        &[make_entry("committed", 1.0, dim)],
+        dim,
+        Quantization::F16,
+        2,
+        false,
+    )
+    .expect("write generation-bound batch");
+    let bytes_before = std::fs::read(&path).expect("read generation-bound WAL");
+
+    let error = append_wal_batch(
+        &path,
+        &[make_entry("wrong-generation", 2.0, dim)],
+        dim,
+        Quantization::F16,
+        3,
+        false,
+    )
+    .expect_err("a stale generation must not be admitted");
+    assert!(
+        error.to_string().contains("generation"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("reread generation-bound WAL"),
+        bytes_before,
+        "the rejected append must not truncate or rewrite the surviving WAL"
+    );
+
+    let (loaded, generation, _) = read_wal(&path, dim, Quantization::F16).unwrap();
+    assert_eq!(generation, 2);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].doc_id, "committed");
+
+    append_wal_batch(
+        &path,
+        &[make_entry("same-generation", 3.0, dim)],
+        dim,
+        Quantization::F16,
+        2,
+        false,
+    )
+    .expect("the matching generation remains appendable");
+    let (loaded, generation, _) = read_wal(&path, dim, Quantization::F16).unwrap();
+    assert_eq!(generation, 2);
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded[1].doc_id, "same-generation");
+
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
 fn sync_failure_rolls_back_batch_bytes_to_pre_append_checkpoint() {
     let path = temp_wal_path("sync-failure-rollback");
     let dim = 4;

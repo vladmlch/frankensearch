@@ -485,8 +485,29 @@ pub fn temporary_output_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    static NEXT_PARENT_DIRECTORY_SYNC_FAILURE: std::cell::RefCell<bool> =
+        const { std::cell::RefCell::new(false) };
+}
+
+#[cfg(all(test, unix))]
+pub fn fail_next_parent_directory_sync() {
+    NEXT_PARENT_DIRECTORY_SYNC_FAILURE.with(|slot| {
+        *slot.borrow_mut() = true;
+    });
+}
+
 #[cfg(unix)]
 pub fn sync_parent_directory(path: &Path) -> SearchResult<()> {
+    #[cfg(test)]
+    if NEXT_PARENT_DIRECTORY_SYNC_FAILURE
+        .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), false))
+    {
+        return Err(SearchError::Io(std::io::Error::other(
+            "injected parent directory sync failure",
+        )));
+    }
     if let Some(parent) = path.parent() {
         let dir = File::open(parent)?;
         dir.sync_all()?;
