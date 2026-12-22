@@ -23,6 +23,15 @@ use frankensearch_core::decision_plane::{
     EvidenceEventType, EvidenceRecord, PipelineAction, PipelineState, ReasonCode, Severity,
 };
 
+/// Fixed betting stake. Because the normalized payoff is bounded to `[-1, 1]`,
+/// every per-step e-factor lies in `[0.5, 1.5]`; no upward or downward clamp is
+/// part of the statistical construction.
+const BETTING_STAKE: f64 = 0.5;
+/// Weight of the bounded score-sign payoff in the combined payoff.
+const SCORE_PAYOFF_WEIGHT: f64 = 0.75;
+/// Weight of the bounded user-engagement payoff in the combined payoff.
+const USER_PAYOFF_WEIGHT: f64 = 0.25;
+
 // ─── Decision ─────────────────────────────────────────────────────────────────
 
 /// Phase transition decision reached by accumulated evidence.
@@ -53,10 +62,14 @@ pub struct PhaseObservation {
 /// Configuration for the sequential testing phase gate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PhaseGateConfig {
-    /// Significance level. Decision is reached when e-value > 1/alpha.
+    /// Family-wise significance level for the two-sided gate. Each arm is
+    /// thresholded at `alpha/2`, so a simultaneous no-effect null controls the
+    /// probability of *either* anytime decision at `alpha` by the union bound.
     /// Default: 0.05 (95% confidence).
     pub alpha: f64,
-    /// Maximum queries before forcing a decision and resetting.
+    /// Maximum queries in one evidence-collection epoch. Reaching this cap does
+    /// **not** force a majority-vote decision (that would not be anytime-valid);
+    /// it closes the epoch undecided unless an e-process threshold was crossed.
     /// Default: 500.
     pub timeout_queries: u64,
     /// Minimum score delta considered meaningful. Observations with
@@ -89,19 +102,64 @@ impl Default for PhaseGateConfig {
 
 /// Anytime-valid sequential testing gate for phase transition decisions.
 ///
-/// Accumulates a running e-value (product of per-query e-factors). The gate
-/// remains undecided until sufficient evidence accumulates. Decisions are
-/// statistically guaranteed: under the null hypothesis,
-/// `P(e-value ever exceeds 1/alpha) <= alpha`.
+/// # Statistical contract
+///
+/// At step `t` the observation is `X_t = (delta_t, U_t)`, where
+/// `delta_t = quality_score - fast_score` must be finite, `U_t = 1` for
+/// `Some(true)` user engagement, `U_t = -1` for `Some(false)`, and `U_t = 0`
+/// when no feedback exists. The filtration is `F_t = sigma(X_1, ..., X_t)`
+/// with `F_0` trivial; the law of each observation may otherwise adapt to the
+/// past. The score component is the exactly odd, bounded transform
+/// `q_t = sign(delta_t) * tanh(abs(delta_t))` outside the configured symmetric
+/// tie dead-zone and zero inside it. The combined normalized payoff is
+///
+/// ```text
+/// z_t = 0.75 q_t + 0.25 U_t,   z_t in [-1, 1].
+/// ```
+///
+/// The refine arm tests the composite null `H0_refine`:
+/// `E[z_t | F_{t-1}] <= 0` almost surely for every `t`. The skip arm tests
+/// `H0_skip`: `E[-z_t | F_{t-1}] <= 0` almost surely for every `t`. In
+/// particular, the canonical no-effect null — conditional sign-exchangeability
+/// of `delta_t` about zero plus uninformative, sign-symmetric user engagement —
+/// has `E[z_t | F_{t-1}] = 0` and belongs to both nulls. Adaptation and
+/// correlation between the score and feedback components do not affect this
+/// implication because expectation is linear and each component is centered
+/// under that canonical null.
+///
+/// With fixed stake `lambda = 0.5`, the per-step factors are
+/// `e_refine,t = 1 + lambda z_t` and `e_skip,t = 1 - lambda z_t`. Both are
+/// strictly positive and lie in `[0.5, 1.5]` without clamping. By construction
+/// `E[e_arm,t | F_{t-1}] <= 1` under that arm's null for every step and every
+/// past history, so each product `E_arm,t = prod_s e_arm,s` is a non-negative
+/// supermartingale (an e-process). Ville's inequality therefore controls the
+/// probability that an arm ever rejects its null. Each arm uses level
+/// `alpha/2` (threshold `2/alpha`); under the simultaneous no-effect point the
+/// union bound controls either false phase decision at family-wise level
+/// `alpha` under arbitrary optional stopping.
+///
+/// The legacy [`Self::e_value`] accessor is the refine arm. The skip arm is
+/// exposed separately through [`PhaseGateDiagnostics`]; `1 / e_value` is never
+/// used as a decision statistic. Reaching `timeout_queries` closes the current
+/// epoch undecided rather than forcing a statistically invalid majority-vote
+/// decision. Manual or expiry resets start a new evidence epoch; the alpha
+/// guarantee above applies within each uninterrupted epoch, and callers that
+/// intentionally chain epochs must allocate alpha across them.
 ///
 /// Thread-safety: this struct is **not** `Sync`. The `TwoTierSearcher` should
 /// hold it behind a `Mutex` or update it from a single thread.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhaseGate {
     config: PhaseGateConfig,
-    /// Running e-value (product of per-query e-factors).
-    /// Starts at 1.0 (no evidence).
+    /// Running refine-arm e-value (product of per-query refine e-factors).
+    /// Starts at 1.0 (no evidence). This field retains the historical
+    /// `e_value` name for API and diagnostics compatibility.
     e_value: f64,
+    /// Running skip-arm e-value. It is *not* derived as `1 / e_value`; doing so
+    /// would not be an e-process. Older serialized gates predate this field and
+    /// deserialize it as the neutral value 1.0.
+    #[serde(default = "neutral_e_value")]
+    skip_e_value: f64,
     /// Current decision, if any.
     decision: Option<PhaseDecision>,
     /// Number of observations since last reset.
@@ -110,6 +168,9 @@ pub struct PhaseGate {
     quality_wins: u64,
     /// Running count of observations where fast was better (or tied).
     fast_wins: u64,
+    /// Whether the fixed-size evidence epoch closed without a decision.
+    #[serde(default)]
+    evidence_closed: bool,
     /// Timestamp of the last observation, used for expiry.
     #[serde(skip)]
     last_updated: Option<std::time::Instant>,
@@ -122,10 +183,12 @@ impl PhaseGate {
         Self {
             config,
             e_value: 1.0,
+            skip_e_value: 1.0,
             decision: None,
             observations: 0,
             quality_wins: 0,
             fast_wins: 0,
+            evidence_closed: false,
             last_updated: None,
         }
     }
@@ -166,8 +229,9 @@ impl PhaseGate {
 
     /// Update the gate with a new observation.
     ///
-    /// Returns evidence records for any state transitions (decision reached
-    /// or timeout-forced reset).
+    /// Returns evidence records for a decision or for closure of an evidence
+    /// epoch. Non-finite score deltas are outside the documented observation
+    /// space and are rejected without being counted as an observation.
     pub fn update(&mut self, obs: &PhaseObservation) -> Vec<EvidenceRecord> {
         let mut evidence = Vec::new();
         if self.is_expired() {
@@ -175,25 +239,23 @@ impl PhaseGate {
         }
         self.last_updated = Some(std::time::Instant::now());
 
-        if !self.config.enabled || self.decision.is_some() {
+        if !self.config.enabled || self.decision.is_some() || self.evidence_closed {
             return evidence;
         }
 
+        let delta = obs.quality_score - obs.fast_score;
+        if !delta.is_finite() {
+            return evidence;
+        }
         self.observations += 1;
 
-        let delta = obs.quality_score - obs.fast_score;
-        // NaN delta silently biases toward SkipQuality — discard the observation.
-        if !delta.is_finite() {
-            return Vec::new();
-        }
-        let e_factor = self.compute_e_factor(delta, obs.user_signal);
+        let refine_factor = self.compute_e_factor(delta, obs.user_signal);
+        let skip_factor = self.compute_skip_e_factor(delta, obs.user_signal);
+        self.e_value *= refine_factor;
+        self.skip_e_value *= skip_factor;
 
-        // Clamp e_factor to avoid numerical explosion.
-        let e_factor = e_factor.clamp(0.01, 100.0);
-        self.e_value *= e_factor;
-
-        // Track win counts for diagnostics.
-        // NaN min_delta → treat as 0.0 (any positive delta is a quality win).
+        // Track win counts for diagnostics. These counts are descriptive only;
+        // they are never a decision statistic.
         let min_delta = sanitize_min_delta(self.config.min_delta);
         if delta > min_delta {
             self.quality_wins += 1;
@@ -201,40 +263,30 @@ impl PhaseGate {
             self.fast_wins += 1;
         }
 
-        let threshold = 1.0 / sanitize_alpha(self.config.alpha);
+        // Union-bound calibration: each of the two one-sided e-processes is
+        // assigned alpha/2, so the simultaneous no-effect point controls either
+        // anytime decision at the configured family-wise alpha.
+        let threshold = 2.0 / sanitize_alpha(self.config.alpha);
 
-        // Check for decision: quality adds value.
         if self.e_value >= threshold {
             self.decision = Some(PhaseDecision::AlwaysRefine);
-            return vec![self.make_decision_evidence(PhaseDecision::AlwaysRefine)];
+            evidence.push(self.make_decision_evidence(PhaseDecision::AlwaysRefine));
+            return evidence;
         }
 
-        // Check for inverse decision: fast is sufficient.
-        // The inverse e-value is 1/e_value.
-        if self.e_value > 0.0 && (1.0 / self.e_value) >= threshold {
+        if self.skip_e_value >= threshold {
             self.decision = Some(PhaseDecision::SkipQuality);
-            return vec![self.make_decision_evidence(PhaseDecision::SkipQuality)];
+            evidence.push(self.make_decision_evidence(PhaseDecision::SkipQuality));
+            return evidence;
         }
 
-        // Timeout: force a decision based on accumulated evidence.
         if self.observations >= self.config.timeout_queries {
-            let forced = if self.quality_wins > self.fast_wins {
-                PhaseDecision::AlwaysRefine
-            } else {
-                PhaseDecision::SkipQuality
-            };
-            self.decision = Some(forced);
-
-            let mut evidence = self.make_decision_evidence(forced);
-            evidence.reason_human = format!(
-                "Phase gate timeout after {} queries; forced decision: {forced:?} \
-                 (quality_wins={}, fast_wins={}, e_value={:.4})",
-                self.observations, self.quality_wins, self.fast_wins, self.e_value,
-            );
-            return vec![evidence];
+            self.evidence_closed = true;
+            evidence.push(self.make_timeout_evidence());
+            return evidence;
         }
 
-        Vec::new()
+        evidence
     }
 
     /// Reset the gate, clearing accumulated evidence and decision.
@@ -243,10 +295,12 @@ impl PhaseGate {
     pub fn reset(&mut self) -> Vec<EvidenceRecord> {
         let had_decision = self.decision.is_some();
         self.e_value = 1.0;
+        self.skip_e_value = 1.0;
         self.decision = None;
         self.observations = 0;
         self.quality_wins = 0;
         self.fast_wins = 0;
+        self.evidence_closed = false;
 
         if had_decision {
             vec![
@@ -265,10 +319,20 @@ impl PhaseGate {
         }
     }
 
-    /// Current running e-value.
+    /// Current running refine-arm e-value.
+    ///
+    /// This accessor retains the historical singular name. It is not used in
+    /// reciprocal form for `SkipQuality`; the independent skip arm is available
+    /// through [`Self::skip_e_value`].
     #[must_use]
     pub const fn e_value(&self) -> f64 {
         self.e_value
+    }
+
+    /// Current running skip-arm e-value.
+    #[must_use]
+    pub const fn skip_e_value(&self) -> f64 {
+        self.skip_e_value
     }
 
     /// Number of observations since last reset.
@@ -282,11 +346,12 @@ impl PhaseGate {
     pub fn diagnostics(&self) -> PhaseGateDiagnostics {
         PhaseGateDiagnostics {
             e_value: self.e_value,
+            skip_e_value: self.skip_e_value,
             decision: self.decision,
             observations: self.observations,
             quality_wins: self.quality_wins,
             fast_wins: self.fast_wins,
-            threshold: 1.0 / sanitize_alpha(self.config.alpha),
+            threshold: 2.0 / sanitize_alpha(self.config.alpha),
         }
     }
 
@@ -298,44 +363,49 @@ impl PhaseGate {
 
     // ─── Internal ─────────────────────────────────────────────────────
 
-    /// Compute the e-factor for a single observation.
+    /// Compute the bounded payoff for one observation.
     ///
-    /// Uses a simple likelihood ratio: under H1 (quality adds value),
-    /// observations where quality > fast are more likely. Under H0 (fast
-    /// is sufficient), the scores are exchangeable.
-    ///
-    /// The e-factor is:
-    /// - `> 1.0` when quality beats fast (evidence for `AlwaysRefine`)
-    /// - `< 1.0` when fast beats quality (evidence for `SkipQuality`)
-    /// - `= 1.0` when tied (no evidence)
-    fn compute_e_factor(&self, delta: f64, user_signal: Option<bool>) -> f64 {
-        // Base e-factor from score delta.
-        let min_delta = sanitize_min_delta(self.config.min_delta);
-        let base = if delta.abs() < min_delta {
-            // Tie: no evidence.
-            1.0
-        } else if delta > 0.0 {
-            // Quality better: evidence for AlwaysRefine.
-            // Smoothly increasing with delta magnitude.
-            1.0 + delta.min(1.0)
-        } else {
-            // Fast better: evidence for SkipQuality.
-            // Smoothly decreasing with delta magnitude.
-            1.0 / (1.0 + delta.abs().min(1.0))
-        };
-
-        // Incorporate user signal if available.
-        match user_signal {
-            Some(true) => {
-                // User engaged with quality-promoted result: strong evidence.
-                base * 1.5
-            }
-            Some(false) => {
-                // User did NOT engage: evidence against quality tier.
-                base * 0.7
-            }
-            None => base,
+    /// The score component is exactly odd in `delta`: the magnitude transform is
+    /// computed once and the sign is applied afterwards, so symmetric positive
+    /// and negative score deltas cancel exactly rather than merely up to libm
+    /// rounding. The user component is separately bounded and centered at zero
+    /// when positive and negative engagement are exchangeable. The weighted sum
+    /// is confined to `[-1, 1]`.
+    fn compute_payoff(&self, delta: f64, user_signal: Option<bool>) -> f64 {
+        if !delta.is_finite() {
+            return 0.0;
         }
+        let min_delta = sanitize_min_delta(self.config.min_delta);
+        let magnitude = delta.abs();
+        let score_payoff = if magnitude < min_delta {
+            0.0
+        } else {
+            let positive = magnitude.tanh();
+            if delta.is_sign_negative() {
+                -positive
+            } else {
+                positive
+            }
+        };
+        let user_payoff = match user_signal {
+            Some(true) => 1.0,
+            Some(false) => -1.0,
+            None => 0.0,
+        };
+        (SCORE_PAYOFF_WEIGHT * score_payoff + USER_PAYOFF_WEIGHT * user_payoff).clamp(-1.0, 1.0)
+    }
+
+    /// Refine-arm per-step e-factor `1 + lambda z_t` for the documented bounded
+    /// payoff. It is strictly inside `[0.5, 1.5]`; no artificial clamp is used.
+    fn compute_e_factor(&self, delta: f64, user_signal: Option<bool>) -> f64 {
+        1.0 + BETTING_STAKE * self.compute_payoff(delta, user_signal)
+    }
+
+    /// Skip-arm per-step e-factor `1 + lambda (-z_t)`. This is a separate valid
+    /// betting factor for the opposite one-sided null, never the reciprocal of
+    /// the refine arm's accumulated e-value.
+    fn compute_skip_e_factor(&self, delta: f64, user_signal: Option<bool>) -> f64 {
+        1.0 - BETTING_STAKE * self.compute_payoff(delta, user_signal)
     }
 
     fn make_decision_evidence(&self, decision: PhaseDecision) -> EvidenceRecord {
@@ -343,9 +413,13 @@ impl PhaseGate {
             PhaseDecision::SkipQuality => (
                 ReasonCode::DECISION_SKIP_HIGH_LOSS,
                 format!(
-                    "Phase gate decided: skip quality (e_value={:.4}, obs={}, \
+                    "Phase gate decided: skip quality (skip_e_value={:.4}, refine_e_value={:.4}, obs={}, \
                      fast_wins={}, quality_wins={})",
-                    self.e_value, self.observations, self.fast_wins, self.quality_wins,
+                    self.skip_e_value,
+                    self.e_value,
+                    self.observations,
+                    self.fast_wins,
+                    self.quality_wins,
                 ),
                 PipelineState::DegradedQuality,
                 PipelineAction::SkipRefinement,
@@ -353,9 +427,13 @@ impl PhaseGate {
             PhaseDecision::AlwaysRefine => (
                 ReasonCode::DECISION_REFINE_NOMINAL,
                 format!(
-                    "Phase gate decided: always refine (e_value={:.4}, obs={}, \
+                    "Phase gate decided: always refine (refine_e_value={:.4}, skip_e_value={:.4}, obs={}, \
                      quality_wins={}, fast_wins={})",
-                    self.e_value, self.observations, self.quality_wins, self.fast_wins,
+                    self.e_value,
+                    self.skip_e_value,
+                    self.observations,
+                    self.quality_wins,
+                    self.fast_wins,
                 ),
                 PipelineState::Nominal,
                 PipelineAction::Refine,
@@ -372,13 +450,38 @@ impl PhaseGate {
         )
         .with_action(action)
     }
+
+    fn make_timeout_evidence(&self) -> EvidenceRecord {
+        EvidenceRecord::new(
+            EvidenceEventType::Transition,
+            ReasonCode::TESTING_CONTINUE,
+            format!(
+                "Phase gate evidence epoch closed after {} queries without an e-process \
+                 decision; remaining undecided and defaulting to refinement \
+                 (refine_e_value={:.4}, skip_e_value={:.4}, quality_wins={}, fast_wins={})",
+                self.observations,
+                self.e_value,
+                self.skip_e_value,
+                self.quality_wins,
+                self.fast_wins,
+            ),
+            Severity::Info,
+            PipelineState::Nominal,
+            "phase_gate",
+        )
+        .with_action(PipelineAction::Refine)
+    }
 }
 
 /// Diagnostic snapshot of the phase gate state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhaseGateDiagnostics {
-    /// Current running e-value.
+    /// Current running refine-arm e-value.
     pub e_value: f64,
+    /// Current running skip-arm e-value. Older serialized diagnostics predate
+    /// this field and deserialize it as the neutral value 1.0.
+    #[serde(default = "neutral_e_value")]
+    pub skip_e_value: f64,
     /// Current decision, if reached.
     pub decision: Option<PhaseDecision>,
     /// Total observations since last reset.
@@ -387,8 +490,12 @@ pub struct PhaseGateDiagnostics {
     pub quality_wins: u64,
     /// Observations where fast tier won (or tied).
     pub fast_wins: u64,
-    /// Decision threshold (1/alpha).
+    /// Per-arm decision threshold (`2/alpha` because each arm receives alpha/2).
     pub threshold: f64,
+}
+
+const fn neutral_e_value() -> f64 {
+    1.0
 }
 
 // ─── Sanitization Helpers ────────────────────────────────────────────────────
@@ -576,31 +683,41 @@ mod tests {
         assert!(gate_with_signal.e_value() < gate_without.e_value());
     }
 
-    // ─── Timeout ────────────────────────────────────────────────────
+    // ─── Timeout / Epoch Closure ────────────────────────────────────
 
     #[test]
-    fn timeout_forces_decision() {
+    fn timeout_closes_epoch_without_forcing_decision() {
         let config = PhaseGateConfig {
             timeout_queries: 5,
             ..test_config()
         };
         let mut gate = PhaseGate::new(config);
 
-        // Feed mixed observations that won't trigger the threshold.
+        let mut evidence = Vec::new();
         for i in 0..5 {
-            if i % 2 == 0 {
-                gate.update(&quality_better_obs(0.02));
+            evidence = if i % 2 == 0 {
+                gate.update(&quality_better_obs(0.02))
             } else {
-                gate.update(&fast_better_obs(0.02));
-            }
+                gate.update(&fast_better_obs(0.02))
+            };
         }
 
-        // Should have forced a decision at observation 5.
-        assert!(gate.decision().is_some());
+        // A majority vote at a fixed timeout is not an e-process decision, so
+        // the epoch closes transparently while the gate remains undecided.
+        assert!(gate.decision().is_none());
+        assert!(!gate.should_skip_quality());
+        assert!(gate.evidence_closed);
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].event_type, EvidenceEventType::Transition);
+        assert!(
+            evidence[0]
+                .reason_human
+                .contains("without an e-process decision")
+        );
     }
 
     #[test]
-    fn timeout_favors_quality_when_quality_wins_more() {
+    fn timeout_does_not_use_quality_majority() {
         let config = PhaseGateConfig {
             timeout_queries: 5,
             min_delta: 0.001,
@@ -608,18 +725,22 @@ mod tests {
         };
         let mut gate = PhaseGate::new(config);
 
-        // 3 quality wins, 2 fast wins.
+        // 3 quality wins, 2 fast wins: still nowhere near the alpha/2 e-value
+        // threshold, so the majority must not become a decision.
         gate.update(&quality_better_obs(0.1));
         gate.update(&fast_better_obs(0.1));
         gate.update(&quality_better_obs(0.1));
         gate.update(&quality_better_obs(0.1));
         gate.update(&fast_better_obs(0.1));
 
-        assert_eq!(gate.decision(), Some(PhaseDecision::AlwaysRefine));
+        assert!(gate.decision().is_none());
+        assert!(gate.evidence_closed);
+        assert_eq!(gate.diagnostics().quality_wins, 3);
+        assert_eq!(gate.diagnostics().fast_wins, 2);
     }
 
     #[test]
-    fn timeout_favors_fast_when_fast_wins_more() {
+    fn timeout_does_not_use_fast_majority() {
         let config = PhaseGateConfig {
             timeout_queries: 5,
             min_delta: 0.001,
@@ -634,7 +755,34 @@ mod tests {
         gate.update(&fast_better_obs(0.1));
         gate.update(&quality_better_obs(0.1));
 
-        assert_eq!(gate.decision(), Some(PhaseDecision::SkipQuality));
+        assert!(gate.decision().is_none());
+        assert!(gate.evidence_closed);
+        assert!(!gate.should_skip_quality());
+        assert_eq!(gate.diagnostics().quality_wins, 2);
+        assert_eq!(gate.diagnostics().fast_wins, 3);
+    }
+
+    #[test]
+    fn closed_epoch_ignores_further_observations_until_reset() {
+        let config = PhaseGateConfig {
+            timeout_queries: 2,
+            ..test_config()
+        };
+        let mut gate = PhaseGate::new(config);
+
+        gate.update(&tied_obs());
+        gate.update(&tied_obs());
+        assert!(gate.evidence_closed);
+        assert_eq!(gate.observations(), 2);
+
+        gate.update(&quality_better_obs(0.9));
+        assert_eq!(gate.observations(), 2);
+        assert!((gate.e_value() - 1.0).abs() < f64::EPSILON);
+
+        let _ = gate.reset();
+        gate.update(&quality_better_obs(0.9));
+        assert_eq!(gate.observations(), 1);
+        assert!(gate.e_value() > 1.0);
     }
 
     // ─── Reset ──────────────────────────────────────────────────────
@@ -726,7 +874,7 @@ mod tests {
         assert_eq!(diag.quality_wins, 1);
         assert_eq!(diag.fast_wins, 1);
         assert!(diag.decision.is_none());
-        assert!((diag.threshold - 20.0).abs() < f64::EPSILON); // 1/0.05
+        assert!((diag.threshold - 40.0).abs() < f64::EPSILON); // 2/0.05 (alpha/2 per arm)
     }
 
     // ─── Evidence Records ───────────────────────────────────────────
@@ -816,13 +964,14 @@ mod tests {
         assert_eq!(decoded.observations, diag.observations);
     }
 
-    // ─── E-factor Clamping ──────────────────────────────────────────
+    // ─── Bounded E-factors ──────────────────────────────────────────
 
     #[test]
-    fn extreme_observations_are_clamped() {
+    fn extreme_observations_stay_within_betting_bounds() {
         let mut gate = PhaseGate::new(test_config());
 
-        // Extreme quality win — e-factor clamped to 100.
+        // Even an unbounded score margin is compressed by the bounded tanh
+        // payoff. One step cannot exceed the natural betting factor 1.5.
         let obs = PhaseObservation {
             fast_score: 0.0,
             quality_score: 100.0,
@@ -830,9 +979,253 @@ mod tests {
         };
         gate.update(&obs);
 
-        // E-value should be clamped, not infinity.
         assert!(gate.e_value().is_finite());
-        assert!(gate.e_value() <= 100.0);
+        assert!(gate.e_value() <= 1.0 + BETTING_STAKE);
+        assert!(gate.skip_e_value() >= 1.0 - BETTING_STAKE);
+    }
+
+    // ─── FS-062 Statistical Validity ───────────────────────────────
+
+    #[test]
+    fn payoff_is_exactly_odd_and_bounded_across_domain() {
+        let gate = PhaseGate::new(test_config());
+        let magnitudes = [
+            0.0,
+            0.009,
+            0.01,
+            0.010_000_000_1,
+            0.1,
+            0.5,
+            1.0,
+            10.0,
+            1.0e100,
+            1.0e300,
+        ];
+
+        for magnitude in magnitudes {
+            for user_signal in [None, Some(true), Some(false)] {
+                let positive = gate.compute_payoff(magnitude, user_signal);
+                let negative_user = user_signal.map(|value| !value);
+                let negative = gate.compute_payoff(-magnitude, negative_user);
+                assert!(
+                    (-1.0..=1.0).contains(&positive),
+                    "payoff out of bounds for magnitude {magnitude}"
+                );
+                assert!(
+                    (positive + negative).abs() <= 1e-15,
+                    "payoff not exactly odd at magnitude {magnitude}: {positive} vs {negative}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn per_step_e_variables_are_positive_and_centered_under_symmetric_null_grid() {
+        let gate = PhaseGate::new(test_config());
+        let magnitudes = [
+            0.0,
+            0.005,
+            0.01,
+            0.010_000_000_1,
+            0.05,
+            0.25,
+            1.0,
+            3.0,
+            100.0,
+            1.0e300,
+        ];
+
+        for magnitude in magnitudes {
+            // Canonical symmetric null: positive and negative score deltas are
+            // exchangeable and positive/negative engagement are exchangeable.
+            // Average over the four sign combinations. Independence is not
+            // needed for centering because the factor is linear in z.
+            let mut refine_total = 0.0;
+            let mut skip_total = 0.0;
+            for delta in [magnitude, -magnitude] {
+                for user_signal in [Some(true), Some(false)] {
+                    let refine = gate.compute_e_factor(delta, user_signal);
+                    let skip = gate.compute_skip_e_factor(delta, user_signal);
+                    assert!(refine > 0.0);
+                    assert!(skip > 0.0);
+                    assert!((0.5..=1.5).contains(&refine));
+                    assert!((0.5..=1.5).contains(&skip));
+                    refine_total += refine;
+                    skip_total += skip;
+                }
+            }
+            let refine_mean = refine_total / 4.0;
+            let skip_mean = skip_total / 4.0;
+            assert!(
+                refine_mean <= 1.0 + 1e-15,
+                "refine conditional mean {refine_mean} exceeds 1 at |delta|={magnitude}"
+            );
+            assert!(
+                skip_mean <= 1.0 + 1e-15,
+                "skip conditional mean {skip_mean} exceeds 1 at |delta|={magnitude}"
+            );
+            assert!((refine_mean - 1.0).abs() <= 1e-15);
+            assert!((skip_mean - 1.0).abs() <= 1e-15);
+        }
+
+        for magnitude in magnitudes {
+            // No user feedback is the centered zero-user-engagement case.
+            let refine_mean = gate
+                .compute_e_factor(magnitude, None)
+                .midpoint(gate.compute_e_factor(-magnitude, None));
+            let skip_mean = gate
+                .compute_skip_e_factor(magnitude, None)
+                .midpoint(gate.compute_skip_e_factor(-magnitude, None));
+            assert!(refine_mean <= 1.0 + 1e-15);
+            assert!(skip_mean <= 1.0 + 1e-15);
+            assert!((refine_mean - 1.0).abs() <= 1e-15);
+            assert!((skip_mean - 1.0).abs() <= 1e-15);
+        }
+    }
+
+    #[test]
+    fn skip_arm_is_an_independent_process_not_reciprocal() {
+        let mut gate = PhaseGate::new(test_config());
+        gate.update(&PhaseObservation {
+            fast_score: 0.5,
+            quality_score: 1.0,
+            user_signal: Some(true),
+        });
+
+        assert!(gate.e_value() > 1.0);
+        assert!(gate.skip_e_value() < 1.0);
+        let reciprocal = 1.0 / gate.e_value();
+        assert!(
+            (gate.skip_e_value() - reciprocal).abs() > 1e-12,
+            "skip arm must not be implemented as 1/E_refine"
+        );
+
+        let diag = gate.diagnostics();
+        assert!((diag.e_value - gate.e_value()).abs() < f64::EPSILON);
+        assert!((diag.skip_e_value - gate.skip_e_value()).abs() < f64::EPSILON);
+    }
+
+    struct XorShift64(u64);
+
+    impl XorShift64 {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn next_bool(&mut self) -> bool {
+            (self.next_u64() & 1) != 0
+        }
+    }
+
+    #[test]
+    fn optional_stopping_monte_carlo_controls_familywise_false_decisions() {
+        // Use a deliberately liberal alpha so threshold crossings are observable
+        // in a deterministic, fast simulation. The implementation allocates
+        // alpha/2 to each arm; the union-bound family-wise budget remains alpha.
+        let alpha = 0.5;
+        let trials = 1_000;
+        let horizon = 2_000;
+        let mut false_decisions = 0_u64;
+        let mut rng = XorShift64(0x9e37_79b9_7f4a_7c15);
+
+        for _trial in 0..trials {
+            let mut gate = PhaseGate::new(PhaseGateConfig {
+                alpha,
+                timeout_queries: horizon + 1,
+                min_delta: 0.01,
+                enabled: true,
+                expiry_ms: None,
+            });
+
+            for _step in 0..horizon {
+                // Magnitude selection is adaptive through the gate's observed
+                // past, while the sign remains conditionally exchangeable. User
+                // engagement is independently sign-symmetric. This is inside the
+                // documented filtration-conditioned canonical null.
+                let magnitude = if gate.quality_wins > gate.fast_wins {
+                    0.05
+                } else {
+                    2.0
+                };
+                let delta = if rng.next_bool() {
+                    magnitude
+                } else {
+                    -magnitude
+                };
+                let user_signal = Some(rng.next_bool());
+                let _ = gate.update(&PhaseObservation {
+                    fast_score: 0.5,
+                    quality_score: 0.5 + delta,
+                    user_signal,
+                });
+
+                if gate.decision().is_some() {
+                    false_decisions += 1;
+                    break;
+                }
+            }
+        }
+
+        let empirical_rate = false_decisions as f64 / f64::from(trials);
+        assert!(
+            empirical_rate <= alpha,
+            "anytime false-decision rate {empirical_rate} exceeds alpha {alpha} \
+             ({false_decisions}/{trials})"
+        );
+    }
+
+    #[test]
+    fn optional_stopping_monte_carlo_produces_no_deterministic_seed_failure() {
+        // A second deterministic seed guards against accidentally tuning the
+        // first simulation to one lucky stream. This uses a smaller trial count
+        // but the same family-wise alpha and adaptive null-generating process.
+        let alpha = 0.5;
+        let trials = 250;
+        let horizon = 1_000;
+        let mut false_decisions = 0_u64;
+        let mut rng = XorShift64(0x243f_6a88_85a3_08d3);
+
+        for _trial in 0..trials {
+            let mut gate = PhaseGate::new(PhaseGateConfig {
+                alpha,
+                timeout_queries: horizon + 1,
+                min_delta: 0.01,
+                enabled: true,
+                expiry_ms: None,
+            });
+            for _step in 0..horizon {
+                let magnitude = if (gate.observations() % 3) == 0 {
+                    1.0
+                } else {
+                    0.2
+                };
+                let delta = if rng.next_bool() {
+                    magnitude
+                } else {
+                    -magnitude
+                };
+                let _ = gate.update(&PhaseObservation {
+                    fast_score: 0.0,
+                    quality_score: delta,
+                    user_signal: Some(rng.next_bool()),
+                });
+                if gate.decision().is_some() {
+                    false_decisions += 1;
+                    break;
+                }
+            }
+        }
+
+        let empirical_rate = false_decisions as f64 / f64::from(trials);
+        assert!(
+            empirical_rate <= alpha,
+            "second-seed false-decision rate {empirical_rate} exceeds alpha {alpha}"
+        );
     }
 
     // ─── bd-f3la tests begin ───

@@ -39,7 +39,13 @@ fn reversed_quality_ranking_does_not_trip_the_circuit_breaker() {
         .with_circuit_breaker(Arc::clone(&breaker));
         for _ in 0..6 {
             let metrics = searcher
-                .search(&cx, "find prior discussion about ownership", 4, |_| None, |_| {})
+                .search(
+                    &cx,
+                    "find prior discussion about ownership",
+                    4,
+                    |_| None,
+                    |_| {},
+                )
                 .await
                 .expect("quality reversal search");
             assert!(metrics.kendall_tau.is_some_and(|tau| tau < -0.99));
@@ -135,7 +141,13 @@ fn phase1_awaits_pending_non_api_embedding_and_lexical_concurrently() {
         )
         .with_lexical(Arc::new(WaitingLexical(Arc::clone(&lexical_polls))));
         let metrics = searcher
-            .search(&cx, "find prior discussion about ownership", 5, |_| None, |_| {})
+            .search(
+                &cx,
+                "find prior discussion about ownership",
+                5,
+                |_| None,
+                |_| {},
+            )
             .await
             .expect("both Pending-first arms must finish");
         assert!(lexical_polls.load(Ordering::Acquire) >= 2);
@@ -1204,14 +1216,21 @@ fn phase_gate_can_preempt_quality_phase() {
         let fast = Arc::new(StubEmbedder::new("fast", 4));
         let quality = Arc::new(StubEmbedder::new("quality", 4));
         let mut phase_gate = PhaseGate::new(PhaseGateConfig {
-            timeout_queries: 1,
+            timeout_queries: 100,
             ..PhaseGateConfig::default()
         });
-        let _ = phase_gate.update(&PhaseObservation {
-            fast_score: 1.0,
-            quality_score: 0.0,
-            user_signal: Some(false),
-        });
+        // A valid e-process requires repeated strong evidence before rejecting
+        // the fast-is-not-worse null; a single observation must not decide.
+        for _ in 0..50 {
+            let _ = phase_gate.update(&PhaseObservation {
+                fast_score: 1.0,
+                quality_score: 0.0,
+                user_signal: Some(false),
+            });
+            if phase_gate.should_skip_quality() {
+                break;
+            }
+        }
         assert!(phase_gate.should_skip_quality());
 
         let searcher = TwoTierSearcher::new(index, fast, TwoTierConfig::default())
@@ -1233,7 +1252,7 @@ fn phase_gate_can_preempt_quality_phase() {
 }
 
 #[test]
-fn phase_gate_updates_after_refinement_and_can_skip_later_queries() {
+fn phase_gate_timeout_does_not_force_skip_later_queries() {
     asupersync::test_utils::run_test_with_cx(|cx| async move {
         let index = build_test_index_with_quality(4);
         let fast = Arc::new(StubEmbedder::new("fast", 4));
@@ -1259,18 +1278,22 @@ fn phase_gate_updates_after_refinement_and_can_skip_later_queries() {
             "first query should not report skip"
         );
 
+        // Regression coverage for the invalid legacy behavior: reaching the
+        // timeout must not convert a fast/tie majority into a SkipQuality
+        // decision. Absent an e-process threshold crossing, refinement remains
+        // the safe undecided default.
         let mut second_phase_count = 0;
         let second_metrics = searcher
             .search(&cx, "test", 5, |_| None, |_| second_phase_count += 1)
             .await
             .expect("second search should succeed");
         assert_eq!(
-            second_phase_count, 1,
-            "second query should reflect the learned gate decision"
+            second_phase_count, 2,
+            "timeout closure alone must not skip the quality phase"
         );
-        assert_eq!(
-            second_metrics.skip_reason.as_deref(),
-            Some("phase_gate_skip_quality")
+        assert!(
+            second_metrics.skip_reason.is_none(),
+            "timeout closure is not a phase-gate skip decision"
         );
     });
 }
