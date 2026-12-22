@@ -32,11 +32,6 @@
       "id": "source-queries-26",
       "path": "tests/fixtures/queries.json",
       "purpose": "harvested identifier, short-keyword, natural-language relevance, and known-miss control slices"
-    },
-    {
-      "id": "source-quality-harness",
-      "path": "crates/frankensearch-fsfs/tests/search_quality_harness.rs",
-      "purpose": "load and differential quality harness for the shared corpus and query slices"
     }
   ],
   "analyzer_cases": [
