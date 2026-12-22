@@ -47,7 +47,8 @@ pub use canonical::{
 };
 pub use cass::{
     CassQueryFilters, CassQueryParser, CassQueryParserConfigError, CassSourceFilter,
-    CassWildcardPattern, cass_has_boolean_operators, cass_sanitize_query,
+    CassWildcardPattern, cass_has_boolean_operators, cass_query_can_use_exact_term_fallback,
+    cass_sanitize_query,
 };
 pub use syntax::{DefaultQueryParser, truncate_query};
 

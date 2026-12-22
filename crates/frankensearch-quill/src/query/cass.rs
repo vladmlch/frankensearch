@@ -3,7 +3,7 @@ use std::ops::Bound;
 use thiserror::Error;
 
 use crate::schema::{Analyzer as AnalyzerKind, FieldDescriptor, FieldKind, SchemaDescriptor};
-use crate::scribe::is_cass_cjk;
+use crate::scribe::{CassAnalyzer, TokenAnalyzer, is_cass_cjk};
 
 use super::MAX_QUERY_LENGTH;
 use super::ast::{
@@ -137,6 +137,29 @@ pub fn cass_sanitize_query(raw: &str) -> String {
         .collect()
 }
 
+/// Reports whether a raw CASS query contains an unquoted non-CJK exact term
+/// whose ordinary parse can acquire the parser-generated prefix arm.
+///
+/// Hosts use this predicate before retrying with
+/// [`CassQueryParser::parse_exact_only`] after a glob expansion refusal
+/// (XRP-003). Explicit wildcards, quoted phrases, and CJK-only operands do not
+/// acquire that hidden arm, so they cannot benefit from the exact-only retry.
+#[must_use]
+pub fn cass_query_can_use_exact_term_fallback(raw_query: &str) -> bool {
+    let mut diagnostics = Vec::new();
+    cass_lex(raw_query, &mut diagnostics).iter().any(|token| {
+        let CassLexToken::Term { text: term, .. } = token else {
+            return false;
+        };
+        cass_operand_parts(term).iter().any(|part| {
+            !part.contains('*')
+                && part
+                    .chars()
+                    .any(|ch| ch.is_alphanumeric() && !is_cass_cjk(ch))
+        })
+    })
+}
+
 fn cass_escape_regex(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len().saturating_mul(2));
     for ch in value.chars() {
@@ -234,6 +257,13 @@ impl CassParserFields {
     pub(super) fn regex_fields(self) -> Vec<u16> {
         Vec::from([self.content, self.title])
     }
+
+    pub(super) fn exact_text_fields(self) -> Vec<QueryField> {
+        Vec::from([
+            QueryField::new(self.title, 1.0),
+            QueryField::new(self.content, 1.0),
+        ])
+    }
 }
 
 /// Native parser for the CASS Boolean grammar.
@@ -309,10 +339,41 @@ impl CassQueryParser {
     }
 
     /// Parse one CASS query and append its structured filters.
+    ///
+    /// Bare exact terms retain the shipping implicit trailing-prefix recall
+    /// arm. Use [`Self::parse_exact_only`] when retrying after that expansion
+    /// refused its bounded term vocabulary.
     #[must_use]
     pub fn parse(&self, raw_query: &str, filters: &CassQueryFilters) -> ParsedQuery {
+        self.parse_with_implicit_prefix(raw_query, filters, true)
+    }
+
+    /// Parse one CASS query without adding parser-generated prefix expansion
+    /// to bare exact terms.
+    ///
+    /// Explicit wildcards written by the user (`serv*`, `*serv`, `se*ver`)
+    /// keep their wildcard meaning. Only the hidden trailing-glob arm added
+    /// to a bare exact literal is omitted. Boolean structure, phrases, field
+    /// constraints, and structured filters are otherwise unchanged.
+    #[must_use]
+    pub fn parse_exact_only(&self, raw_query: &str, filters: &CassQueryFilters) -> ParsedQuery {
+        self.parse_with_implicit_prefix(raw_query, filters, false)
+    }
+
+    fn parse_with_implicit_prefix(
+        &self,
+        raw_query: &str,
+        filters: &CassQueryFilters,
+        implicit_prefix: bool,
+    ) -> ParsedQuery {
         let (admitted_query, was_truncated) = truncated_prefix(raw_query);
-        self.parse_admitted(admitted_query, was_truncated, filters, |_| {})
+        self.parse_admitted(
+            admitted_query,
+            was_truncated,
+            filters,
+            implicit_prefix,
+            |_| {},
+        )
     }
 
     /// Parse one CASS query and retain the exact lexer/lowering witness.
@@ -334,7 +395,7 @@ impl CassQueryParser {
         cass_observation_preflight(raw_query, filters)?;
         let (admitted_query, was_truncated) = truncated_prefix(raw_query);
         let mut observed_tokens = Vec::new();
-        let parsed = self.parse_admitted(admitted_query, was_truncated, filters, |tokens| {
+        let parsed = self.parse_admitted(admitted_query, was_truncated, filters, true, |tokens| {
             observed_tokens.extend(tokens.iter().map(CassLexToken::observed));
         });
         Ok(CassParsedQueryObservation {
@@ -350,6 +411,7 @@ impl CassQueryParser {
         admitted_query: &str,
         was_truncated: bool,
         filters: &CassQueryFilters,
+        implicit_prefix: bool,
         mut observe_tokens: Observe,
     ) -> ParsedQuery
     where
@@ -376,6 +438,7 @@ impl CassQueryParser {
             tokens,
             position: 0,
             open_groups: 0,
+            implicit_prefix,
             diagnostics,
         };
         let parsed = grammar.parse();
@@ -461,111 +524,239 @@ impl CassQueryParser {
         }
     }
 
-    fn lower_term(&self, raw: &str) -> Query {
-        let parts = cass_sanitize_query(raw)
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        self.lower_compound(&parts)
+    fn lower_term(&self, raw: &str, implicit_prefix: bool) -> Result<Query, QueryDiagnosticKind> {
+        if raw.trim().is_empty() {
+            return Ok(Query::empty());
+        }
+        let parts = cass_operand_parts(raw);
+        if parts.is_empty() {
+            return Err(QueryDiagnosticKind::DroppedFragment);
+        }
+        self.lower_compound(&parts, implicit_prefix)
     }
 
-    fn lower_compound(&self, parts: &[String]) -> Query {
-        let queries = parts
-            .iter()
-            .filter_map(|part| self.lower_term_part(part))
-            .collect::<Vec<_>>();
-        cass_required_query(queries)
+    fn lower_compound(
+        &self,
+        parts: &[String],
+        implicit_prefix: bool,
+    ) -> Result<Query, QueryDiagnosticKind> {
+        let mut queries = Vec::new();
+        for part in parts {
+            if let Some(query) = self.lower_term_part(part, implicit_prefix)? {
+                queries.push(query);
+            }
+        }
+        Ok(cass_required_query(queries))
     }
 
-    fn lower_term_part(&self, raw: &str) -> Option<Query> {
+    /// Lower a non-CJK exact/prefix literal with the shipping exact arm and,
+    /// when enabled, an unwindowed trailing-prefix arm over title and content.
+    ///
+    /// The engine recognizes this exact-or-variant shape and gives the
+    /// glob arm's exact literal a higher constant score than mere extensions
+    /// (FS-013), while still decoding variant postings only once.
+    fn lower_exact_or_prefix_term(&self, term: &str, expand_prefix: bool) -> Query {
+        // Prefix columns contain edge n-grams, so an exact term lookup in
+        // those columns is itself a prefix match. When expansion is disabled
+        // (a quoted term or XRP-003's exact-only retry), exact means only the
+        // positional title/content fields.
+        let exact_fields = if expand_prefix {
+            self.fields.searchable()
+        } else {
+            self.fields.exact_text_fields()
+        };
+        let exact = Query::term(exact_fields, term.to_owned());
+        if !expand_prefix {
+            return exact;
+        }
+        Query::boolean(
+            Vec::from([
+                BooleanClause::new(Occur::Should, exact),
+                BooleanClause::new(
+                    Occur::Should,
+                    Query::glob(self.fields.regex_fields(), format!("{term}*")),
+                ),
+            ]),
+            Some(BooleanOperator::Or),
+        )
+    }
+
+    fn lower_term_part(
+        &self,
+        raw: &str,
+        implicit_prefix: bool,
+    ) -> Result<Option<Query>, QueryDiagnosticKind> {
         let pattern = CassWildcardPattern::parse(raw);
+        let explicit_prefix = matches!(pattern, CassWildcardPattern::Prefix(_));
+        let bare_exact = matches!(pattern, CassWildcardPattern::Exact(_));
         match pattern {
             CassWildcardPattern::Exact(term) | CassWildcardPattern::Prefix(term) => {
                 if term.is_empty() {
-                    return None;
+                    return Err(QueryDiagnosticKind::DroppedFragment);
+                }
+                let expand_prefix = explicit_prefix || (bare_exact && implicit_prefix);
+                let core = raw.trim_matches('*');
+                if cass_short_ascii_operand_is_admitted(core) {
+                    return Ok(Some(self.lower_exact_or_prefix_term(&term, expand_prefix)));
+                }
+                // Analyze the original spelling before case mapping. Unicode
+                // lowercase can expand bytes (dotted İ), and that expansion
+                // must remain one token just as it was at ingest time.
+                let fragments = cass_analyzed_fragments(core)?;
+                if fragments.terms.is_empty() {
+                    return Err(QueryDiagnosticKind::DroppedFragment);
+                }
+                if fragments.terms.len() == 1 && !fragments.terms[0].chars().any(is_cass_cjk) {
+                    // A complete Unicode word remains one indexed token. Keep
+                    // it on the ordinary exact/prefix path so FS-013's exact
+                    // dominance and XRP-003's exact-only retry apply uniformly
+                    // to ASCII and Cyrillic.
+                    return Ok(Some(self.lower_exact_or_prefix_term(
+                        &fragments.terms[0],
+                        expand_prefix,
+                    )));
+                }
+                if cass_needs_indexed_fragments(raw) || cass_has_mixed_ascii_cjk(raw) {
+                    let word_tail = fragments
+                        .terms
+                        .last()
+                        .is_some_and(|term| !term.chars().any(is_cass_cjk));
+                    let implicit_unicode_prefix = bare_exact
+                        && implicit_prefix
+                        && (2..=20).contains(&core.chars().take(21).count());
+                    return Ok(Some(self.lower_indexed_fragments(
+                        &fragments,
+                        (explicit_prefix || implicit_unicode_prefix)
+                            && fragments.ends_with_token
+                            && word_tail,
+                    )));
                 }
                 if term.chars().any(is_cass_cjk) {
                     let terms = cass_cjk_terms(&term);
-                    return Some(cass_required_query(
+                    return Ok(Some(cass_required_query(
                         terms
                             .into_iter()
-                            .map(|text| Query::term(self.fields.searchable(), text))
+                            .map(|text| {
+                                let fields = if implicit_prefix {
+                                    self.fields.searchable()
+                                } else {
+                                    self.fields.exact_text_fields()
+                                };
+                                Query::term(fields, text)
+                            })
                             .collect(),
-                    ));
+                    )));
                 }
-                // CASS fork (cass-prefix-expansion): exact and prefix
-                // literals lower to two OR'd arms instead of the incumbent
-                // single term query. The first arm is the incumbent four
-                // field `TermQuery` (`title`, `content`, `title_prefix`,
-                // `content_prefix`); the second arm expands `term*` as a
-                // trailing-star glob over the unwindowed `content` field.
-                // The `content_prefix` edge-ngram column is built over only
-                // the first 4 KiB of each document, so the incumbent arm
-                // alone silently missed every document whose only matching
-                // token sits past that window (`docker` matched
-                // `dockerfile` inside the window, but not at offset 5 KiB).
-                // The glob arm walks each leaf's own `content` term
-                // dictionary (`leaf_glob_terms`), so a prefix that expands
-                // past the per-leaf cap is a typed
-                // `GlobExpansionLimitExceeded` refusal naming the pattern
-                // and a query whose expansion work exceeds the fuel budget
-                // is a typed `QueryFuelExhausted` refusal - never a silent
-                // under-match. Because this exact arm walks the same token
-                // over the full `content` field, the lowering recognizes
-                // this two-arm shape (`two_arm_variants_glob` in
-                // `index.rs`) and drops the glob arm's own literal term
-                // from the expansion: every document that literal names is
-                // already matched by the Term arm, and decoding its posting
-                // list again was the single largest cost of a common-term
-                // arm. The arm's constant boost therefore lands on documents
-                // a proper extension of the term pulled in (`errors`, not
-                // `error`); a document whose only globset membership was the
-                // literal keeps its Term-arm match and BM25 and loses only
-                // the flat boost. CJK literals keep the bigram lowering
-                // above: the decomposition already covers the unwindowed
-                // `content` field, and bigram globs would explode the
-                // expansion.
-                Some(Query::boolean(
-                    Vec::from([
-                        BooleanClause::new(
-                            Occur::Should,
-                            Query::term(self.fields.searchable(), term.clone()),
-                        ),
-                        BooleanClause::new(
-                            Occur::Should,
-                            Query::glob(Vec::from([self.fields.content]), format!("{term}*")),
-                        ),
-                    ]),
-                    Some(BooleanOperator::Or),
-                ))
+                Ok(Some(self.lower_exact_or_prefix_term(&term, expand_prefix)))
             }
             CassWildcardPattern::Suffix(_)
             | CassWildcardPattern::Substring(_)
             | CassWildcardPattern::Complex(_) => {
-                Some(Query::glob(self.fields.regex_fields(), raw.to_lowercase()))
+                if (cass_needs_indexed_fragments(raw) && !cass_word_glob_admitted(raw))
+                    || cass_has_mixed_ascii_cjk(raw)
+                {
+                    // One dictionary glob can expand inside one Unicode word,
+                    // but it cannot cross tokenizer separators or CJK bigram
+                    // runs without changing the operand's meaning.
+                    return Err(QueryDiagnosticKind::DroppedFragment);
+                }
+                if !cass_short_ascii_operand_is_admitted(raw.trim_matches('*'))
+                    && cass_analyzed_fragments(raw.trim_matches('*'))?
+                        .terms
+                        .is_empty()
+                {
+                    return Err(QueryDiagnosticKind::DroppedFragment);
+                }
+                Ok(Some(Query::glob(
+                    self.fields.regex_fields(),
+                    raw.to_lowercase(),
+                )))
             }
         }
     }
 
-    fn lower_phrase(&self, raw: &str) -> Query {
-        let terms = cass_sanitize_query(raw)
-            .split_whitespace()
-            .map(|term| term.trim_matches('*').to_lowercase())
-            .filter(|term| !term.is_empty())
-            .collect::<Vec<_>>();
-        if terms.len() == 1 && !terms[0].chars().any(is_cass_cjk) {
-            return Query::term(
-                Vec::from([
-                    QueryField::new(self.fields.title, 1.0),
-                    QueryField::new(self.fields.content, 1.0),
-                ]),
-                terms[0].clone(),
+    fn lower_indexed_fragments(&self, fragments: &CassIndexedFragments, prefix: bool) -> Query {
+        let terms = &fragments.terms;
+        let fields = Vec::from([
+            QueryField::new(self.fields.title, 1.0),
+            QueryField::new(self.fields.content, 1.0),
+        ]);
+        if !terms.iter().any(|term| term.chars().any(is_cass_cjk)) {
+            if terms.len() == 1 {
+                return self.lower_exact_or_prefix_term(&terms[0], prefix);
+            }
+            // Fragments of one source operand must be adjacent, ordered, and
+            // in one field. An unordered conjunction would admit unrelated prose.
+            return Query::phrase(
+                fields,
+                terms
+                    .iter()
+                    .zip(&fragments.positions)
+                    .map(|(text, position)| PositionedTerm::new(*position, text.clone()))
+                    .collect(),
+                0,
+                prefix,
             );
         }
-        if terms.is_empty() || terms.iter().any(|term| term.chars().any(is_cass_cjk)) {
-            return self.lower_compound(&terms);
+        // CJK bigrams share an analyzer position but are all required: treating
+        // them as phrase alternatives would admit only one bigram. Distinct CJK
+        // runs stay distinct, so mixed operands never invent a bigram across an
+        // intervening word.
+        let clauses = [self.fields.title, self.fields.content]
+            .into_iter()
+            .map(|field| {
+                let required = terms
+                    .iter()
+                    .enumerate()
+                    .map(|(index, term)| {
+                        if prefix && index + 1 == terms.len() {
+                            Query::glob(Vec::from([field]), format!("{term}*"))
+                        } else {
+                            Query::term(vec![QueryField::new(field, 1.0)], term.clone())
+                        }
+                    })
+                    .collect();
+                BooleanClause::new(Occur::Should, cass_required_query(required))
+            })
+            .collect();
+        Query::boolean(clauses, Some(BooleanOperator::Or))
+    }
+
+    fn lower_phrase(&self, raw: &str) -> Result<Query, QueryDiagnosticKind> {
+        let parts = cass_operand_parts(raw)
+            .into_iter()
+            .map(|part| part.trim_matches('*').to_owned())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>();
+        if parts.is_empty() {
+            return Err(QueryDiagnosticKind::DroppedFragment);
         }
-        Query::phrase(
+        for part in &parts {
+            if part.contains('*')
+                || (!cass_short_ascii_operand_is_admitted(part)
+                    && cass_analyzed_fragments(part)?.terms.is_empty())
+            {
+                return Err(QueryDiagnosticKind::DroppedFragment);
+            }
+        }
+        if cass_needs_indexed_fragments(raw) {
+            let fragments = cass_analyzed_fragments(&parts.join(" "))?;
+            return Ok(self.lower_indexed_fragments(&fragments, false));
+        }
+        let terms = parts
+            .iter()
+            .map(|part| part.to_lowercase())
+            .collect::<Vec<_>>();
+        if terms.len() > CASS_MAX_QUERY_FRAGMENTS {
+            return Err(QueryDiagnosticKind::DroppedFragment);
+        }
+        if terms.len() <= 1 || terms.iter().any(|term| term.chars().any(is_cass_cjk)) {
+            // Quoted operands are exact-only even when they contain one term.
+            // In particular they must never acquire the bare-term implicit
+            // prefix arm (FS-013/XRP-003).
+            return self.lower_compound(&parts, false);
+        }
+        Ok(Query::phrase(
             Vec::from([
                 QueryField::new(self.fields.title, 1.0),
                 QueryField::new(self.fields.content, 1.0),
@@ -577,8 +768,100 @@ impl CassQueryParser {
                 .collect(),
             0,
             false,
-        )
+        ))
     }
+}
+
+const CASS_MAX_QUERY_FRAGMENTS: usize = 256;
+
+struct CassIndexedFragments {
+    terms: Vec<String>,
+    positions: Vec<u32>,
+    ends_with_token: bool,
+}
+
+fn cass_needs_indexed_fragments(raw: &str) -> bool {
+    raw.chars().any(|ch| !ch.is_ascii() && !is_cass_cjk(ch))
+}
+
+/// A Unicode glob may expand within one non-CJK word. Separators and CJK
+/// runs require multiple dictionary terms, which one glob cannot represent.
+fn cass_word_glob_admitted(raw: &str) -> bool {
+    raw.chars()
+        .all(|ch| matches!(ch, '*' | '-') || (ch.is_alphanumeric() && !is_cass_cjk(ch)))
+}
+
+/// A mixed operand crosses tokenizer runs even without unsupported scalars.
+/// Keep its word terms and CJK run boundaries: filtering to CJK first would
+/// turn `東京abc大阪` into `東京大阪`, dropping `abc` and inventing `京大`.
+fn cass_has_mixed_ascii_cjk(raw: &str) -> bool {
+    raw.chars().any(is_cass_cjk) && raw.bytes().any(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// Preserve combining marks and original case inside affected operands.
+/// ASCII punctuation still separates independent unquoted operands; repeated
+/// hyphens remain separators while a single compound hyphen is retained.
+fn cass_operand_parts(raw: &str) -> Vec<String> {
+    if !cass_needs_indexed_fragments(raw) {
+        return cass_sanitize_query(raw)
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+    }
+    raw.split("--")
+        .flat_map(|part| {
+            part.split(|ch: char| {
+                ch.is_whitespace()
+                    || (ch.is_ascii() && !ch.is_ascii_alphanumeric() && !matches!(ch, '*' | '-'))
+            })
+        })
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A short ASCII operand with an alphanumeric byte necessarily emits a token,
+/// and no source run can exceed the analyzer's 256-byte boundary. Keep the
+/// unchanged common ASCII path free of fragment/position vector allocations.
+fn cass_short_ascii_operand_is_admitted(raw: &str) -> bool {
+    raw.is_ascii() && raw.len() <= 256 && raw.bytes().any(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// Reuse the indexing token pipeline on the original source spelling.
+/// Retain positions and distinct CJK runs, and refuse filtered required tokens
+/// rather than compacting a phrase or weakening an expression under OR/NOT.
+fn cass_analyzed_fragments(raw: &str) -> Result<CassIndexedFragments, QueryDiagnosticKind> {
+    let mut fragments = Vec::new();
+    let mut positions = Vec::new();
+    let mut covered_to = 0;
+    let mut filtered = false;
+    let mut overflow = false;
+    CassAnalyzer::default().analyze(AnalyzerKind::CassPrefixNormalize, raw, &mut |token| {
+        if token.offset_from > covered_to {
+            filtered |= raw[covered_to..token.offset_from]
+                .chars()
+                .any(char::is_alphanumeric);
+        }
+        covered_to = covered_to.max(token.offset_to);
+        if fragments.len() < CASS_MAX_QUERY_FRAGMENTS {
+            fragments.push(token.text.clone());
+            positions.push(token.position);
+        } else {
+            overflow = true;
+        }
+    });
+    filtered |= raw[covered_to..].chars().any(char::is_alphanumeric);
+    if filtered {
+        return Err(QueryDiagnosticKind::TermLengthLimit);
+    }
+    if overflow {
+        return Err(QueryDiagnosticKind::DroppedFragment);
+    }
+    Ok(CassIndexedFragments {
+        terms: fragments,
+        positions,
+        ends_with_token: covered_to == raw.len(),
+    })
 }
 
 fn required_cass_field<F>(
@@ -875,6 +1158,8 @@ struct CassGrammar {
     position: usize,
     /// Parentheses entered and not yet closed.
     open_groups: usize,
+    /// Whether bare exact terms receive parser-generated trailing-prefix recall.
+    implicit_prefix: bool,
     diagnostics: Vec<QueryDiagnostic>,
 }
 
@@ -997,7 +1282,13 @@ impl CassGrammar {
         self.position += 1;
         match token {
             CassLexToken::Term { text, offset } => {
-                let query = self.parser.lower_term(&text);
+                let query = match self.parser.lower_term(&text, self.implicit_prefix) {
+                    Ok(query) => query,
+                    Err(kind) => {
+                        self.lowering_diagnostic(kind, "term", offset);
+                        return None;
+                    }
+                };
                 if query.is_empty() {
                     self.syntax_diagnostic("empty term operand was skipped", offset);
                     return None;
@@ -1008,7 +1299,13 @@ impl CassGrammar {
                 })
             }
             CassLexToken::Phrase { text, offset } => {
-                let query = self.parser.lower_phrase(&text);
+                let query = match self.parser.lower_phrase(&text) {
+                    Ok(query) => query,
+                    Err(kind) => {
+                        self.lowering_diagnostic(kind, "phrase", offset);
+                        return None;
+                    }
+                };
                 if query.is_empty() {
                     self.syntax_diagnostic("empty phrase operand was skipped", offset);
                     return None;
@@ -1038,6 +1335,31 @@ impl CassGrammar {
             | CassLexToken::Not { .. }
             | CassLexToken::RParen { .. } => None,
         }
+    }
+
+    fn lowering_diagnostic(&mut self, kind: QueryDiagnosticKind, operand: &str, offset: usize) {
+        let message = match kind {
+            QueryDiagnosticKind::TermLengthLimit => {
+                format!(
+                    "CASS query lowering: {operand} contains a token over the 256-byte source boundary"
+                )
+            }
+            QueryDiagnosticKind::DroppedFragment => {
+                format!(
+                    "CASS query lowering: {operand} has no searchable tokens or exceeds the fragment limit"
+                )
+            }
+            _ => format!("CASS query lowering: invalid {operand}"),
+        };
+        emit_diagnostic(
+            &mut self.diagnostics,
+            QueryDiagnostic {
+                kind,
+                message,
+                byte_offset: Some(offset),
+                fragment: None,
+            },
+        );
     }
 
     fn syntax_diagnostic(&mut self, message: &str, offset: usize) {

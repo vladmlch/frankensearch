@@ -11,10 +11,9 @@ use super::tantivy_err;
 use super::tokenizer::cass_ensure_tokenizer;
 
 /// Schema version namespace used for cass-compatible Tantivy indexes.
-pub const CASS_SCHEMA_VERSION: &str = "v8";
+pub const CASS_SCHEMA_VERSION: &str = "v9-unicode";
 /// Content hash used to detect schema/tokenizer changes that require rebuild.
-pub const CASS_SCHEMA_HASH: &str =
-    "tantivy-schema-v8-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external";
+pub const CASS_SCHEMA_HASH: &str = "tantivy-schema-v9-unicode-alphanumeric-lowercase-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external";
 
 /// Returns true if the given stored hash matches the current schema hash.
 #[must_use]

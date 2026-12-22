@@ -123,47 +123,95 @@ fn cjk_mixed_text_tokenizes_both() {
 }
 
 #[test]
-fn cass_tokenizer_matches_legacy_regex_boundaries() {
-    let regex_pattern = r"[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*|[\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u309F\u30A0-\u30FF\uAC00-\uD7AF\u3100-\u312F\u3300-\u33FF\uF900-\uFAFF\U00020000-\U0002A6DF]+";
-    let mut regex = RegexTokenizer::new(regex_pattern).unwrap();
-    let mut custom = CassTokenizer::default();
-
-    for text in [
-        "",
-        "Hello, happy tax payer!",
-        "bd-q3fy foo_bar baz-qux",
-        "abc-123 -- def",
-        "Hello搜索World",
-        "foo搜索-barあいう123",
-        "caf\u{00E9} 𠀀 token",
-        "multi---dash and trailing- hyphen",
+fn cass_tokenizer_unicode_word_boundaries() {
+    for (text, expected) in [
+        ("", Vec::new()),
+        (
+            "Hello, happy tax payer!",
+            vec!["Hello", "happy", "tax", "payer"],
+        ),
+        (
+            "bd-q3fy foo_bar baz-qux",
+            vec!["bd-q3fy", "foo", "bar", "baz-qux"],
+        ),
+        ("abc-123 -- def", vec!["abc-123", "def"]),
+        ("Hello搜索World", vec!["Hello", "搜索", "World"]),
+        (
+            "foo搜索-barあいう123",
+            vec!["foo", "搜索", "bar", "あいう", "123"],
+        ),
+        ("café 𠀀 token", vec!["café", "𠀀", "token"]),
+        ("KÉRLEK", vec!["KÉRLEK"]),
+        ("İstanbul", vec!["İstanbul"]),
+        ("Straße привет", vec!["Straße", "привет"]),
+        ("северо-западный", vec!["северо-западный"]),
+        ("東京é大阪", vec!["東京", "é", "大阪"]),
+        (
+            "multi---dash and trailing- hyphen",
+            vec!["multi", "dash", "and", "trailing", "hyphen"],
+        ),
     ] {
-        let mut regex_stream = regex.token_stream(text);
-        let mut regex_tokens = Vec::new();
-        while regex_stream.advance() {
-            let token = regex_stream.token();
-            regex_tokens.push((
+        let mut tokenizer = CassTokenizer::default();
+        let mut stream = tokenizer.token_stream(text);
+        let mut tokens = Vec::new();
+        while stream.advance() {
+            let token = stream.token();
+            tokens.push((
                 token.text.clone(),
                 token.offset_from,
                 token.offset_to,
                 token.position,
             ));
         }
-
-        let mut custom_stream = custom.token_stream(text);
-        let mut custom_tokens = Vec::new();
-        while custom_stream.advance() {
-            let token = custom_stream.token();
-            custom_tokens.push((
-                token.text.clone(),
-                token.offset_from,
-                token.offset_to,
-                token.position,
-            ));
-        }
-
-        assert_eq!(custom_tokens, regex_tokens, "token mismatch for {text:?}");
+        let expected = expected
+            .iter()
+            .scan((0_usize, 0_usize), |(cursor, position), expected| {
+                let start = text[*cursor..].find(expected).map(|at| *cursor + at)?;
+                let end = start + expected.len();
+                *cursor = end;
+                *position += 1;
+                Some(((*expected).to_owned(), start, end, *position - 1))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(tokens, expected, "token mismatch for {text:?}");
     }
+}
+
+#[test]
+fn cass_normalize_admission_happens_before_unicode_lowercase_expansion() {
+    let mut analyzer = TextAnalyzer::builder(CassTokenizer::default())
+        .filter(CassNormalizeAndLimit)
+        .build();
+
+    let expanding = "İ".repeat(128); // 256 source bytes, 384 lowercase bytes.
+    {
+        let mut stream = analyzer.token_stream(&expanding);
+        assert!(
+            stream.advance(),
+            "128 dotted-I chars are exactly 256 source bytes"
+        );
+        assert_eq!(stream.token().text, "i\u{307}".repeat(128));
+        assert!(!stream.advance());
+    }
+
+    let rejected = "Я".repeat(129); // 258 source bytes before case mapping.
+    {
+        let mut stream = analyzer.token_stream(&rejected);
+        assert!(
+            !stream.advance(),
+            "the source-token byte boundary is inclusive at 256"
+        );
+    }
+
+    let mut stream = analyzer.token_stream("KÉRLEK İstanbul Straße привет \u{212A}");
+    let mut tokens = Vec::new();
+    while stream.advance() {
+        tokens.push(stream.token().text.clone());
+    }
+    assert_eq!(
+        tokens,
+        vec!["kérlek", "i\u{307}stanbul", "straße", "привет", "k"]
+    );
 }
 
 #[test]

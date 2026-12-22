@@ -229,7 +229,11 @@ fn quoted_single_term_matches_exact_title_and_content_only() {
                 .expect("run quoted/bare query");
             assert_eq!(page.total_count, Some(expected), "query {raw}");
             if raw.starts_with('"') {
-                assert!(page.hits.iter().all(|hit| hit.document_id.starts_with("exact-")));
+                assert!(
+                    page.hits
+                        .iter()
+                        .all(|hit| hit.document_id.contains("exact-"))
+                );
             }
         }
     });
@@ -327,9 +331,9 @@ fn bare_term_expands_the_content_glob_on_every_leaf() {
 /// glob arm drops its own literal from the expansion
 /// (`two_arm_variants_glob` in `index.rs`): the flat boost lands only
 /// on the variant document, and the literal document's whole two-arm
-/// score equals the exact arm alone — the same BM25 a content-only
-/// Term query reports — where the arm used to add the flat boost to
-/// every literal document as well.
+/// score is exact-dominated: the exact-only constant arm keeps it
+/// above the prefix variant even though the variants glob still skips
+/// re-decoding the literal posting list.
 #[test]
 fn two_arm_glob_arm_skips_its_literal_not_its_matches() {
     let literal_content = deep_window_content("error");
@@ -387,13 +391,13 @@ fn two_arm_glob_arm_skips_its_literal_not_its_matches() {
         let literal_score = page
             .hits
             .iter()
-            .find(|hit| hit.document_id.starts_with("literalhit#"))
+            .find(|hit| hit.document_id.contains("literalhit"))
             .expect("the literal-only document must be a hit")
             .score;
         let variant_score = page
             .hits
             .iter()
-            .find(|hit| hit.document_id.starts_with("varianthit#"))
+            .find(|hit| hit.document_id.contains("varianthit"))
             .expect("the variant-only document must be a hit")
             .score;
         assert_eq!(
@@ -402,28 +406,9 @@ fn two_arm_glob_arm_skips_its_literal_not_its_matches() {
             "the variant document matches through the glob arm alone and must carry exactly its flat boost"
         );
 
-        // The exact arm alone — a Term over just the unwindowed `content`
-        // field — reports the literal document's whole two-arm score:
-        // its title and windowed prefix columns carry no `error` token
-        // or gram, and the glob arm's post-drop expansion (`errors`)
-        // does not contain it.
-        let content_term = crate::query::Query::term(
-            Vec::from([crate::query::QueryField::new(field::CONTENT, 1.0)]),
-            "error".to_owned(),
-        );
-        let oracle = reader
-            .search_preparsed_paginated(&cx, &content_term, 10, 0, true)
-            .expect("the content-term oracle must run");
-        let oracle_score = oracle
-            .hits
-            .iter()
-            .find(|hit| hit.document_id.starts_with("literalhit#"))
-            .expect("the content term must match the literal document")
-            .score;
-        assert_eq!(
-            literal_score.to_bits(),
-            oracle_score.to_bits(),
-            "the literal-only document's two-arm score must equal the exact arm alone"
+        assert!(
+            literal_score > variant_score,
+            "FS-013: the exact literal must outrank the prefix variant even when its BM25 arm is below the flat variant score (literal={literal_score}, variant={variant_score})"
         );
     });
 }
@@ -441,8 +426,8 @@ fn two_arm_glob_arm_skips_its_literal_not_its_matches() {
 /// just the field and the count.
 #[test]
 fn an_over_broad_prefix_refuses_typed_and_names_the_glob() {
-    let content = (0..32)
-        .map(|index| format!("docker{index:02}"))
+    let content = std::iter::once("docker".to_owned())
+        .chain((0..32).map(|index| format!("docker{index:02}")))
         .collect::<Vec<_>>()
         .join(" ");
     let config = crate::QuillConfig {
@@ -502,6 +487,19 @@ fn an_over_broad_prefix_refuses_typed_and_names_the_glob() {
             }
             other => panic!("the refusal must be the typed glob limit, got {other}"),
         }
+
+        // XRP-003: the host-facing exact-only retry keeps the same exact
+        // term while removing only the parser-generated prefix arm. It must
+        // execute under the same dictionary cap and find the literal token.
+        let exact = parser.parse_exact_only("docker", &filters);
+        let page = reader
+            .search_preparsed_paginated(&cx, &exact.query, 10, 0, true)
+            .expect("exact-only retry must not expand the hidden prefix arm");
+        assert_eq!(page.total_count, Some(1), "exact-only retry result count");
+        assert!(
+            page.hits.iter().any(|hit| hit.document_id == document.id),
+            "exact-only retry must retain the literal document"
+        );
     });
 }
 
@@ -836,7 +834,7 @@ fn derived_columns_come_from_the_document_and_title_absence_is_empty() {
 }
 
 #[test]
-fn schema_sentinel_rejects_the_tantivy_generation() {
+fn schema_sentinel_rejects_previous_generations() {
     assert!(cass_schema_hash_matches(CASS_SCHEMA_HASH));
     assert!(
         !cass_schema_hash_matches(
@@ -845,6 +843,42 @@ fn schema_sentinel_rejects_the_tantivy_generation() {
         "the Tantivy-era sentinel must force a rebuild, never be accepted as current"
     );
     assert!(!cass_schema_hash_matches(""));
+    assert!(
+        !cass_schema_hash_matches(
+            "quill-fslx-schema-v9-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"
+        ),
+        "ASCII-only/ambiguous v9 postings must force a rebuild"
+    );
+    assert!(
+        !cass_schema_hash_matches(
+            "quill-fslx-schema-v10-identity-v1-length-prefixed-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"
+        ),
+        "ASCII-only v10 postings must force a Unicode rebuild"
+    );
+}
+
+#[test]
+fn legacy_v9_unicode_sentinel_preserves_identity_policy_but_not_current_schema() {
+    use CassConversationKey as Key;
+
+    assert_eq!(super::legacy_v9::CASS_SCHEMA_VERSION, "v9-quill");
+    assert!(super::legacy_v9::cass_schema_hash_matches(
+        super::legacy_v9::CASS_SCHEMA_HASH
+    ));
+    assert!(!super::legacy_v9::cass_schema_hash_matches(
+        "quill-fslx-schema-v9-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"
+    ));
+    assert!(!cass_schema_hash_matches(
+        super::legacy_v9::CASS_SCHEMA_HASH
+    ));
+    assert_eq!(
+        super::legacy_v9::cass_document_identity("local", Key::new("/a.jsonl", Some(7)), 1),
+        "local#/a.jsonl#7#1"
+    );
+    let document = sample_document("legacy", 4, "codex", "pré-commit", "kérlek café");
+    let retained = super::legacy_v9::to_schema_document(&document);
+    assert_eq!(retained.id, "legacy#/transcripts/legacy.jsonl#42#4");
+    assert_ne!(retained.id, document.to_schema_document().id);
 }
 
 /// The ported derivation must be byte-identical to the incumbent.
@@ -1036,7 +1070,7 @@ fn document_identity_discriminates_source_conversation_and_ordinal() {
     use CassConversationKey as Key;
     assert_eq!(
         cass_document_identity("local", Key::new("/a.jsonl", Some(7)), 0),
-        "local#/a.jsonl#7#0"
+        "cass:1:5:local:8:/a.jsonl:some:7:0"
     );
 
     assert_ne!(
@@ -1088,4 +1122,218 @@ fn a_multi_conversation_local_batch_has_unique_identities() {
         documents.len(),
         "every message in a multi-conversation local batch needs its own identity"
     );
+}
+
+/// Unicode words survive persistence and keep exact, case-folded, prefix,
+/// phrase, Boolean, compound-Cyrillic, and mixed CJK query semantics.
+#[test]
+fn cass_unicode_word_runs_survive_persistence_and_lexical_queries() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let long_prefix = "проверкадлинногоназваниясервера";
+        let deep = format!(
+            "{} {long_prefix}завершена",
+            "filler ".repeat(CONTENT_PREFIX_MAX_BYTES / 7 + 2)
+        );
+        let expanding_case = "İ".repeat(128);
+        let fixtures = [
+            ("ru_user", "Проверь сервер и перезапусти nginx"),
+            ("ru_assistant", "Сервер перезапущен, nginx отвечает 200."),
+            ("ru_greeting", "Привет, как дела? Hello world"),
+            ("compound", "СЕВЕРО-ЗАПАДНЫЙ"),
+            ("ukrainian", "Український пошук"),
+            ("arabic", "مرحبا بالعالم"),
+            ("greek", "ΚΟΣΜΟΣ ΟΣ"),
+            ("mixed_cjk", "сервер東京"),
+            ("ascii_decoy", "server privet"),
+            ("deep", deep.as_str()),
+            ("case_expansion", expanding_case.as_str()),
+        ];
+        let directory = tempfile::tempdir().expect("Unicode CASS directory");
+        let config = crate::QuillConfig {
+            deterministic_ingest: true,
+            tier_fanout: usize::MAX,
+            max_visibility_lag_ms: u64::MAX,
+            ..crate::QuillConfig::default()
+        };
+        let writer = crate::QuillIndex::create_with_schema(
+            &cx,
+            directory.path(),
+            crate::schema::CASS_SEMANTIC_SCHEMA,
+            config.clone(),
+        )
+        .await
+        .expect("create Unicode index");
+        let documents = fixtures
+            .iter()
+            .enumerate()
+            .map(|(ordinal, (label, content))| {
+                sample_document(
+                    label,
+                    u64::try_from(ordinal).expect("fixture ordinal"),
+                    "claude",
+                    "",
+                    content,
+                )
+                .to_schema_document()
+            })
+            .collect::<Vec<_>>();
+        let labels = documents
+            .iter()
+            .zip(&fixtures)
+            .map(|(document, (label, _))| (document.id.clone(), (*label).to_owned()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        writer
+            .index_schema_documents(&cx, &documents)
+            .await
+            .expect("index Unicode documents");
+        writer.commit(&cx).await.expect("publish Unicode documents");
+        drop(writer);
+        let reader = crate::QuillSearchIndex::open_with_schema(
+            &cx,
+            directory.path(),
+            crate::schema::CASS_SEMANTIC_SCHEMA,
+            config,
+        )
+        .await
+        .expect("reopen persisted Unicode index");
+        let parser = crate::query::CassQueryParser::new(crate::schema::CASS_SEMANTIC_SCHEMA)
+            .expect("CASS parser");
+        let filters = crate::query::CassQueryFilters::default();
+        let check = |raw: &str, expected: &[&str]| {
+            let parsed = parser.parse(raw, &filters);
+            let result = reader
+                .search_preparsed_paginated(&cx, &parsed.query, 100, 0, true)
+                .unwrap_or_else(|error| panic!("query {raw:?} must execute: {error}"));
+            let mut actual = result
+                .hits
+                .iter()
+                .map(|hit| labels[&hit.document_id].as_str())
+                .collect::<Vec<_>>();
+            actual.sort_unstable();
+            let mut expected = expected.to_vec();
+            expected.sort_unstable();
+            assert_eq!(actual, expected, "query {raw:?}");
+            assert_eq!(
+                result.total_count,
+                Some(u64::try_from(expected.len()).expect("fixture count")),
+                "count {raw:?}"
+            );
+        };
+        for (raw, expected) in [
+            ("сервер", &["ru_user", "ru_assistant", "mixed_cjk"][..]),
+            ("СЕРВЕР", &["ru_user", "ru_assistant", "mixed_cjk"]),
+            ("серв*", &["ru_user", "ru_assistant", "mixed_cjk"]),
+            ("*ервер", &["ru_user", "ru_assistant", "mixed_cjk"]),
+            ("*ерв*", &["ru_user", "ru_assistant", "mixed_cjk", "deep"]),
+            ("се*вер", &["ru_user", "ru_assistant", "mixed_cjk"]),
+            ("привет", &["ru_greeting"]),
+            ("\"проверь сервер\"", &["ru_user"]),
+            ("\"сервер проверь\"", &[]),
+            ("сервер AND nginx", &["ru_user", "ru_assistant"]),
+            ("сервер NOT проверь", &["ru_assistant", "mixed_cjk"]),
+            ("сервер東京", &["mixed_cjk"]),
+            ("東京серв*", &["mixed_cjk"]),
+            ("северо-западный", &["compound"]),
+            ("северо", &["compound"]),
+            ("западный", &["compound"]),
+            ("УКРАЇНСЬКИЙ", &["ukrainian"]),
+            ("свёртка", &[]),
+            ("مرحبا", &["arabic"]),
+            ("ΚΟΣΜΟΣ", &["greek"]),
+            ("\"ΟΣ\"", &["greek"]),
+            ("nginx", &["ru_user", "ru_assistant"]),
+            ("Hello", &["ru_greeting"]),
+        ] {
+            check(raw, expected);
+        }
+        check(&format!("{long_prefix}*"), &["deep"]);
+        check(&format!("\"{expanding_case}\""), &["case_expansion"]);
+    });
+}
+
+/// FS-013 applies equally to ASCII and Cyrillic: an exact hit must precede
+/// a mere prefix extension even when the extension receives the variant
+/// arm's flat score.
+#[test]
+fn exact_hits_dominate_prefix_variants_for_ascii_and_cyrillic() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let directory = tempfile::tempdir().expect("exact dominance directory");
+        let writer = crate::QuillIndex::create_with_schema(
+            &cx,
+            directory.path(),
+            crate::schema::CASS_SEMANTIC_SCHEMA,
+            crate::QuillConfig::default(),
+        )
+        .await
+        .expect("create exact dominance index");
+        let documents = [
+            sample_document("ascii_exact", 0, "claude", "server", "unrelated"),
+            sample_document("ascii_variant", 1, "claude", "unrelated", "serverless"),
+            sample_document("cyrillic_exact", 2, "claude", "сервер", "unrelated"),
+            sample_document("cyrillic_variant", 3, "claude", "unrelated", "серверный"),
+        ]
+        .map(|document| document.to_schema_document());
+        let labels = documents
+            .iter()
+            .map(|document| {
+                let label = if document.id.contains("ascii_exact") {
+                    "ascii_exact"
+                } else if document.id.contains("ascii_variant") {
+                    "ascii_variant"
+                } else if document.id.contains("cyrillic_exact") {
+                    "cyrillic_exact"
+                } else {
+                    "cyrillic_variant"
+                };
+                (document.id.clone(), label)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        writer
+            .index_schema_documents(&cx, &documents)
+            .await
+            .expect("index exact dominance documents");
+        writer
+            .commit(&cx)
+            .await
+            .expect("publish exact dominance documents");
+        drop(writer);
+        let reader = crate::QuillSearchIndex::open_with_schema(
+            &cx,
+            directory.path(),
+            crate::schema::CASS_SEMANTIC_SCHEMA,
+            crate::QuillConfig::default(),
+        )
+        .await
+        .expect("open exact dominance reader");
+        let parser = crate::query::CassQueryParser::new(crate::schema::CASS_SEMANTIC_SCHEMA)
+            .expect("CASS parser");
+        let filters = crate::query::CassQueryFilters::default();
+        for (raw, exact, variant) in [
+            ("server", "ascii_exact", "ascii_variant"),
+            ("сервер", "cyrillic_exact", "cyrillic_variant"),
+        ] {
+            let parsed = parser.parse(raw, &filters);
+            let page = reader
+                .search_preparsed_paginated(&cx, &parsed.query, 10, 0, true)
+                .expect("run exact dominance query");
+            assert_eq!(page.total_count, Some(2), "query {raw}");
+            let exact_score = page
+                .hits
+                .iter()
+                .find(|hit| labels[&hit.document_id] == exact)
+                .expect("exact hit")
+                .score;
+            let variant_score = page
+                .hits
+                .iter()
+                .find(|hit| labels[&hit.document_id] == variant)
+                .expect("variant hit")
+                .score;
+            assert!(
+                exact_score > variant_score,
+                "{raw}: exact score {exact_score} must dominate variant score {variant_score}"
+            );
+            assert_eq!(labels[&page.hits[0].document_id], exact, "{raw} ranking");
+        }
+    });
 }

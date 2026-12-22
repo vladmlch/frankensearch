@@ -462,6 +462,14 @@ fn nested_disjunction_under_conjunction_matches_set_algebra_in_every_layout() {
         }
     }
 
+    let code_by_document_id: std::collections::HashMap<String, u64> = messages
+        .iter()
+        .enumerate()
+        .map(|(position, (session, index, _))| {
+            (document(position, false).id, session * 100 + index)
+        })
+        .collect();
+
     asupersync::test_utils::run_test_with_cx(|cx| async move {
         let config = crate::QuillConfig {
             tier_fanout: usize::MAX,
@@ -548,14 +556,9 @@ fn nested_disjunction_under_conjunction_matches_set_algebra_in_every_layout() {
                     .hits
                     .iter()
                     .map(|hit| {
-                        let session: u64 = hit.document_id[1..3].parse().expect("session");
-                        let index: u64 = hit
-                            .document_id
-                            .rsplit('#')
-                            .next()
-                            .and_then(|tail| tail.parse().ok())
-                            .expect("msg_idx");
-                        session * 100 + index
+                        *code_by_document_id
+                            .get(&hit.document_id)
+                            .expect("fixture document identity")
                     })
                     .collect();
                 let expected_count = u64::try_from(expected.len()).expect("count");

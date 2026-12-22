@@ -1,7 +1,8 @@
-use frankensearch_core::error::SearchResult;
+use frankensearch_core::error::{SearchError, SearchResult};
 use tantivy::Term;
 use tantivy::query::{
-    AllQuery, BooleanQuery, Occur, PhraseQuery, Query, RangeQuery, RegexQuery, TermQuery,
+    AllQuery, BooleanQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, RangeQuery, RegexQuery,
+    TermQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 use tracing::warn;
@@ -14,15 +15,14 @@ use super::query::{
     cass_sanitize_query,
 };
 use super::schema::CassFields;
-use super::tokenizer::is_cjk;
+use super::tokenizer::{
+    cass_prefix_analyzer, is_cass_tokenizer_cjk, is_cass_tokenizer_word, is_cjk,
+};
 
 /// Normalize a term into tokenizer-aligned parts (preserving `*` for wildcards).
 #[must_use]
 fn cass_normalize_term_parts(raw: &str) -> Vec<String> {
-    cass_sanitize_query(raw)
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect()
+    cass_operand_parts(raw)
 }
 
 /// Normalize phrase text into tokenizer-aligned terms (lowercased, no wildcards).
@@ -215,16 +215,23 @@ impl CassOracleGrammar<'_> {
         };
         self.position += 1;
         let query = match token {
-            CassQueryToken::Term(term) => cass_build_compound_term_query(
-                &cass_normalize_term_parts(term),
-                self.fields,
-                self.regex_query_factory,
-            )?,
-            CassQueryToken::Phrase(phrase) => cass_build_phrase_query(
-                &cass_normalize_phrase_terms(phrase),
-                self.fields,
-                self.regex_query_factory,
-            )?,
+            CassQueryToken::Term(term) => Some(
+                cass_build_compound_term_query(
+                    &cass_normalize_term_parts(term),
+                    self.fields,
+                    self.regex_query_factory,
+                )?
+                .ok_or_else(|| cass_normalization_error("operand has no searchable terms"))?,
+            ),
+            CassQueryToken::Phrase(phrase) => Some(
+                cass_build_phrase_query(
+                    phrase,
+                    &cass_normalize_phrase_terms(phrase),
+                    self.fields,
+                    self.regex_query_factory,
+                )?
+                .ok_or_else(|| cass_normalization_error("phrase has no searchable terms"))?,
+            ),
             CassQueryToken::LParen => {
                 self.open_groups += 1;
                 let inner = self.parse_or()?;
@@ -367,10 +374,49 @@ fn cass_build_compound_term_query(
     let mut subqueries: Vec<Box<dyn Query>> = Vec::new();
     for part in parts {
         let pattern = CassWildcardPattern::parse(part);
-        let term_shoulds = cass_build_term_query_clauses(&pattern, fields, regex_query_factory)?;
-        if !term_shoulds.is_empty() {
+        let core = part.trim_matches('*');
+        if cass_ascii_operand_admitted(core) {
+            let term_shoulds =
+                cass_build_term_query_clauses(&pattern, fields, regex_query_factory)?;
             subqueries.push(Box::new(BooleanQuery::new(term_shoulds)));
+            continue;
         }
+        let fragments = cass_analyzed_fragments(core)?;
+        if fragments.terms.is_empty() {
+            return Err(cass_normalization_error("operand has no searchable terms"));
+        }
+        if cass_needs_indexed_fragments(part) || cass_has_mixed_ascii_cjk(part) {
+            let prefix = match pattern {
+                CassWildcardPattern::Exact(_) => (2..=20).contains(&core.chars().take(21).count()),
+                CassWildcardPattern::Prefix(_) => true,
+                CassWildcardPattern::Suffix(_)
+                | CassWildcardPattern::Substring(_)
+                | CassWildcardPattern::Complex(_) => {
+                    if !cass_word_glob_is_admitted(part) {
+                        return Err(cass_normalization_error(
+                            "wildcards cannot span separate tokenizer runs",
+                        ));
+                    }
+                    let term_shoulds =
+                        cass_build_term_query_clauses(&pattern, fields, regex_query_factory)?;
+                    subqueries.push(Box::new(BooleanQuery::new(term_shoulds)));
+                    continue;
+                }
+            } && fragments.ends_with_token
+                && fragments
+                    .terms
+                    .last()
+                    .is_some_and(|term| !term.chars().any(is_cass_tokenizer_cjk));
+            subqueries.push(cass_build_indexed_fragments_query(
+                &fragments, prefix, fields,
+            ));
+            continue;
+        }
+        let term_shoulds = cass_build_term_query_clauses(&pattern, fields, regex_query_factory)?;
+        if term_shoulds.is_empty() {
+            return Err(cass_normalization_error("operand has no searchable terms"));
+        }
+        subqueries.push(Box::new(BooleanQuery::new(term_shoulds)));
     }
 
     Ok(match subqueries.len() {
@@ -383,8 +429,69 @@ fn cass_build_compound_term_query(
     })
 }
 
+/// Keep an affected operand adjacent, ordered and inside one logical field.
+/// CJK bigrams share positions but are all required, so they retain same-field
+/// conjunction. Prefixes use the complete positional fields, including text
+/// beyond the stored edge-prefix window.
+fn cass_build_indexed_fragments_query(
+    fragments: &CassIndexedFragments,
+    prefix: bool,
+    fields: &CassFields,
+) -> Box<dyn Query> {
+    if fragments.terms.is_empty() {
+        return cass_match_none_query();
+    }
+    let positional = !fragments.terms.iter().any(|term| contains_cjk(term));
+    let mut field_queries: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(2);
+    for field in [fields.title, fields.content] {
+        if positional && (prefix || fragments.terms.len() > 1) {
+            let terms = fragments
+                .terms
+                .iter()
+                .zip(&fragments.positions)
+                .map(|(term, position)| (*position, Term::from_field_text(field, term)))
+                .collect();
+            let query: Box<dyn Query> = if prefix {
+                Box::new(PhrasePrefixQuery::new_with_offset(terms))
+            } else {
+                Box::new(PhraseQuery::new_with_offset(terms))
+            };
+            field_queries.push((Occur::Should, query));
+            continue;
+        }
+        if positional && fragments.terms.len() == 1 {
+            field_queries.push((
+                Occur::Should,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(field, &fragments.terms[0]),
+                    IndexRecordOption::WithFreqsAndPositions,
+                )),
+            ));
+            continue;
+        }
+        let mut musts: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(fragments.terms.len());
+        for (index, fragment) in fragments.terms.iter().enumerate() {
+            let query = if prefix && index + 1 == fragments.terms.len() {
+                Box::new(PhrasePrefixQuery::new_with_offset(vec![(
+                    fragments.positions[index],
+                    Term::from_field_text(field, fragment),
+                )])) as Box<dyn Query>
+            } else {
+                Box::new(TermQuery::new(
+                    Term::from_field_text(field, fragment),
+                    IndexRecordOption::WithFreqsAndPositions,
+                )) as Box<dyn Query>
+            };
+            musts.push((Occur::Must, query));
+        }
+        field_queries.push((Occur::Should, Box::new(BooleanQuery::new(musts))));
+    }
+    Box::new(BooleanQuery::new(field_queries))
+}
+
 /// Build a phrase query (exact order) across title/content fields.
 fn cass_build_phrase_query(
+    raw: &str,
     terms: &[String],
     fields: &CassFields,
     regex_query_factory: CassRegexQueryFactory,
@@ -394,6 +501,13 @@ fn cass_build_phrase_query(
     }
     if terms.len() == 1 {
         return cass_build_compound_term_query(terms, fields, regex_query_factory);
+    }
+
+    if cass_needs_indexed_fragments(raw) {
+        let fragments = cass_analyzed_fragments(&terms.join(" "))?;
+        return Ok(Some(cass_build_indexed_fragments_query(
+            &fragments, false, fields,
+        )));
     }
 
     // If any term contains CJK, fall back to compound term query (AND of bigrams)
@@ -411,6 +525,111 @@ fn cass_build_phrase_query(
         shoulds.push((Occur::Should, Box::new(PhraseQuery::new(phrase_terms))));
     }
     Ok(Some(Box::new(BooleanQuery::new(shoulds))))
+}
+
+struct CassIndexedFragments {
+    terms: Vec<String>,
+    positions: Vec<usize>,
+    ends_with_token: bool,
+}
+
+/// Analyze original source with the complete registered prefix pipeline.
+/// It retains compound tokens and positional CJK bigrams without adding
+/// hyphen alternatives that would broaden an exact compound. Retain positions
+/// and refuse filtered required runs instead of compacting a phrase or
+/// weakening an expression under OR/NOT.
+fn cass_analyzed_fragments(raw: &str) -> SearchResult<CassIndexedFragments> {
+    let mut analyzer = cass_prefix_analyzer();
+    let mut stream = analyzer.token_stream(raw);
+    let mut terms = Vec::new();
+    let mut positions = Vec::new();
+    let mut covered_to = 0;
+    let mut filtered = false;
+    while stream.advance() {
+        let token = stream.token();
+        if token.offset_from > covered_to {
+            filtered |= raw[covered_to..token.offset_from]
+                .chars()
+                .any(char::is_alphanumeric);
+        }
+        covered_to = covered_to.max(token.offset_to);
+        if terms.len() == CASS_MAX_QUERY_FRAGMENTS {
+            return Err(cass_normalization_error(
+                "operand has too many indexed fragments",
+            ));
+        }
+        terms.push(token.text.clone());
+        positions.push(token.position);
+    }
+    filtered |= raw[covered_to..].chars().any(char::is_alphanumeric);
+    if filtered {
+        return Err(cass_normalization_error(
+            "an indexed fragment exceeds 256 bytes",
+        ));
+    }
+    Ok(CassIndexedFragments {
+        terms,
+        positions,
+        ends_with_token: covered_to == raw.len(),
+    })
+}
+
+const CASS_MAX_QUERY_FRAGMENTS: usize = 256;
+
+fn cass_needs_indexed_fragments(raw: &str) -> bool {
+    raw.chars()
+        .any(|ch| !ch.is_ascii() && !is_cass_tokenizer_cjk(ch))
+}
+
+/// A glob can address one Unicode word without crossing a CJK run or a
+/// separator. Analyze its fragments separately for the token byte limit.
+fn cass_word_glob_is_admitted(raw: &str) -> bool {
+    raw.chars().any(is_cass_tokenizer_word)
+        && raw
+            .chars()
+            .all(|ch| is_cass_tokenizer_word(ch) || matches!(ch, '-' | '*'))
+}
+
+/// Keep ASCII words and CJK runs separate instead of inventing bigrams across
+/// an intervening word in a mixed operand such as `東京abc大阪`.
+fn cass_has_mixed_ascii_cjk(raw: &str) -> bool {
+    raw.chars().any(is_cass_tokenizer_cjk) && raw.bytes().any(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// Preserve combining marks and original case inside affected operands.
+/// ASCII punctuation still separates independent unquoted operands; repeated
+/// hyphens remain separators while a single compound hyphen is retained.
+fn cass_operand_parts(raw: &str) -> Vec<String> {
+    if !cass_needs_indexed_fragments(raw) {
+        return cass_sanitize_query(raw)
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+    }
+    raw.split("--")
+        .flat_map(|part| {
+            part.split(|ch: char| {
+                ch.is_whitespace()
+                    || (ch.is_ascii() && !ch.is_ascii_alphanumeric() && !matches!(ch, '*' | '-'))
+            })
+        })
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A short ASCII operand containing a letter or digit necessarily contributes
+/// an admitted token. Avoid analyzer allocations on the existing ASCII path.
+fn cass_ascii_operand_admitted(raw: &str) -> bool {
+    raw.len() <= 256 && raw.is_ascii() && raw.bytes().any(|byte| byte.is_ascii_alphanumeric())
+}
+
+fn cass_normalization_error(reason: &str) -> SearchError {
+    SearchError::InvalidConfig {
+        field: "cass_query.normalization".to_owned(),
+        value: "query rejected".to_owned(),
+        reason: reason.to_owned(),
+    }
 }
 
 /// Build Tantivy query clauses from boolean tokens.

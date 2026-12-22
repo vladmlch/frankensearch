@@ -33,7 +33,7 @@ mod tests;
 /// This is deliberately not `v8`: `v8` names the Tantivy-era on-disk
 /// generation, and reusing it would invite a consumer to open FSLX segments
 /// with a Tantivy reader or the reverse.
-pub const CASS_SCHEMA_VERSION: &str = "v9-quill";
+pub const CASS_SCHEMA_VERSION: &str = "v11-quill";
 
 /// Rebuild sentinel recorded beside a CASS index.
 ///
@@ -42,7 +42,7 @@ pub const CASS_SCHEMA_VERSION: &str = "v9-quill";
 /// difference. It names the engine because the engine determines the on-disk
 /// format, and the analyzer family because a tokenizer change silently
 /// invalidates every posting.
-pub const CASS_SCHEMA_HASH: &str = "quill-fslx-schema-v9-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external";
+pub const CASS_SCHEMA_HASH: &str = "quill-fslx-schema-v11-identity-v1-length-prefixed-unicode-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external";
 
 /// Longest preview retained in the stored `preview` column, in characters.
 pub const PREVIEW_MAX_CHARS: usize = 400;
@@ -72,6 +72,69 @@ pub fn cass_index_dir(base: &Path) -> std::io::Result<PathBuf> {
     let dir = base.join("index").join(CASS_SCHEMA_VERSION);
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+/// Explicit access to an existing `v9-quill` identity generation.
+///
+/// A caller can retain its v9 directory and primary keys while rebuilding the
+/// derived index with Unicode word runs. The sentinel and native analyzer tags
+/// deliberately reject the original ASCII-only generation. Every writer,
+/// upsert, and deletion must use this same identity policy; accepting these
+/// keys while writing length-prefixed identities would duplicate messages.
+///
+/// This policy deliberately retains v9's delimiter-based identities, including
+/// their historical ambiguities. Migration to the default length-prefixed
+/// identities remains a separate, explicit generation rebuild.
+pub mod legacy_v9 {
+    use super::{CassConversationKey, CassDocument, Path, PathBuf, SchemaDocument};
+
+    /// Directory generation used by CASS before the identity migration.
+    pub const CASS_SCHEMA_VERSION: &str = "v9-quill";
+
+    /// Unicode tokenizer sentinel, retaining the v9 primary-key policy.
+    /// The original v9 sentinel must trigger a full derived-index rebuild.
+    pub const CASS_SCHEMA_HASH: &str = "quill-fslx-schema-v9-unicode-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external";
+
+    /// Whether `stored` names the retained v9 schema and identity policy.
+    #[must_use]
+    pub fn cass_schema_hash_matches(stored: &str) -> bool {
+        stored == CASS_SCHEMA_HASH
+    }
+
+    /// Resolve and create the retained v9 index directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying I/O error when the directory cannot be created.
+    pub fn cass_index_dir(base: &Path) -> std::io::Result<PathBuf> {
+        let dir = base.join("index").join(CASS_SCHEMA_VERSION);
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    /// Reproduce a v9 primary key for reads, upserts, and deletions.
+    #[must_use]
+    pub fn cass_document_identity(
+        source_id: &str,
+        conversation: CassConversationKey<'_>,
+        msg_idx: u64,
+    ) -> String {
+        let path = conversation.source_path;
+        conversation.id.map_or_else(
+            || format!("{source_id}#{path}#{msg_idx}"),
+            |id| format!("{source_id}#{path}#{id}#{msg_idx}"),
+        )
+    }
+
+    /// Project unchanged CASS columns using the retained v9 primary key.
+    #[must_use]
+    pub fn to_schema_document(document: &CassDocument) -> SchemaDocument {
+        document.to_schema_document_with_identity(cass_document_identity(
+            &document.source_id,
+            CassConversationKey::for_document(document.as_ref()),
+            document.msg_idx,
+        ))
+    }
 }
 
 /// Segment-count threshold at which a CASS index wants compaction.
@@ -237,8 +300,20 @@ pub fn cass_document_identity(
 ) -> String {
     let path = conversation.source_path;
     conversation.id.map_or_else(
-        || format!("{source_id}#{path}#{msg_idx}"),
-        |id| format!("{source_id}#{path}#{id}#{msg_idx}"),
+        || {
+            format!(
+                "cass:1:{}:{source_id}:{}:{path}:none:{msg_idx}",
+                source_id.len(),
+                path.len()
+            )
+        },
+        |id| {
+            format!(
+                "cass:1:{}:{source_id}:{}:{path}:some:{id}:{msg_idx}",
+                source_id.len(),
+                path.len()
+            )
+        },
     )
 }
 
@@ -449,14 +524,18 @@ impl CassDocument {
     /// batch can skip the copy by building [`CassFieldValues`] directly.
     #[must_use]
     pub fn to_schema_document(&self) -> SchemaDocument {
+        self.to_schema_document_with_identity(cass_document_identity(
+            &self.source_id,
+            CassConversationKey::for_document(self.as_ref()),
+            self.msg_idx,
+        ))
+    }
+
+    fn to_schema_document_with_identity(&self, id: String) -> SchemaDocument {
         let derived = CassDerivedColumns::derive(self.as_ref());
         let values = CassFieldValues::build(self.as_ref(), &derived);
         SchemaDocument {
-            id: cass_document_identity(
-                &self.source_id,
-                CassConversationKey::for_document(self.as_ref()),
-                self.msg_idx,
-            ),
+            id,
             indexed: values
                 .indexed
                 .iter()
