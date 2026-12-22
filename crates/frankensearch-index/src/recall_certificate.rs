@@ -25,6 +25,29 @@
 //! Both return the trivial bound `0.0` when the sample is too small to certify
 //! anything at the requested error level (rather than inventing a number, which is
 //! precisely the failure mode of the heuristic they replace).
+//!
+//! # Simultaneous candidate-grid guarantee
+//!
+//! Selecting one `ef_search` from a pre-committed candidate grid evaluates several
+//! dependent hypotheses on the same calibration queries. The selection entry points
+//! therefore treat the caller-supplied error budget (`alpha`/`delta`) as a
+//! **family-wise** budget over the complete unique grid of size `m`, not as a
+//! per-candidate budget. They evaluate every candidate at the union-bound budget
+//! `alpha_eff = alpha / m` (respectively `delta_eff = delta / m`). Consequently,
+//! for measurable per-certificate error events `Bad_g`,
+//!
+//! ```text
+//!     P(any certified candidate in the grid is erroneous)
+//!       <= P(union_{g in G} Bad_g) <= sum_{g in G} alpha/m = alpha,
+//! ```
+//!
+//! by Boole's inequality, with no independence assumption across candidates or
+//! across the shared calibration queries. This remains true when measurement is
+//! lazy and short-circuits: `m` is the size of the full pre-committed grid, not
+//! the number of candidates measured before stopping. `m = 1` reduces exactly to
+//! the unadjusted single-certificate bound. If `alpha / m` underflows to zero the
+//! procedures become maximally conservative and cannot certify a positive bound;
+//! they never silently weaken the advertised family-wise budget.
 
 /// Split-conformal **lower tolerance bound** on per-query recall.
 ///
@@ -137,6 +160,22 @@ pub fn mean_recall_lower_bound_bernstein(recalls: &[f64], delta: f64) -> f64 {
     bound.clamp(0.0, 1.0)
 }
 
+/// Per-candidate error budget used for simultaneous certification over a grid.
+///
+/// Returns `error_budget / candidate_count` for a valid budget in `(0, 1)` and a
+/// non-zero count. Returns `0.0` for an empty grid or invalid budget; all certificate
+/// constructors already treat a zero/invalid budget as maximally conservative, so bad
+/// metadata can only reduce certification power, never inflate it.
+#[must_use]
+pub fn simultaneous_candidate_alpha(error_budget: f64, candidate_count: usize) -> f64 {
+    if !(0.0..1.0).contains(&error_budget) || candidate_count == 0 {
+        return 0.0;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let count = candidate_count as f64;
+    error_budget / count
+}
+
 /// A certified `ef_search` choice: the smallest `ef` whose conformal recall lower
 /// bound meets the target, together with the certified bound and whether the target
 /// was actually met.
@@ -144,19 +183,28 @@ pub fn mean_recall_lower_bound_bernstein(recalls: &[f64], delta: f64) -> f64 {
 pub struct CertifiedEf {
     /// The chosen `ef_search`.
     pub ef_search: usize,
-    /// The certified per-query recall lower bound at this `ef` (holds w.p. ≥ 1−α).
+    /// The certified per-query recall lower bound at this `ef` (holds w.p. ≥ `1−α_eff`).
     pub certified_recall: f64,
     /// `true` iff `certified_recall ≥ target` — i.e. the recall budget is met with
-    /// a finite-sample guarantee (the automated sign-off).
+    /// a finite-sample simultaneous guarantee (the automated sign-off).
     pub meets_target: bool,
+    /// Union-bound per-candidate error budget actually used for this certificate.
+    /// This equals the caller's family-wise budget divided by the full unique
+    /// candidate-grid size, including candidates skipped by lazy short-circuiting.
+    pub effective_alpha: f64,
+    /// Number of unique candidates in the pre-committed grid.
+    pub candidate_count: usize,
 }
 
 /// Select the **minimal `ef_search` whose certified recall lower bound meets
 /// `target`** — the automated replacement for a human recall-budget sign-off.
 ///
 /// `calibration` pairs each candidate `ef_search` with its measured per-query
-/// recall sample. Returns the smallest `ef` for which
-/// <code>[conformal_recall_lower_bound](recalls, alpha) ≥ target</code> (cheapest ANN that
+/// recall sample. The complete unique candidate set has size `m`; every candidate
+/// is evaluated at `alpha_eff = alpha / m`, so `alpha` is the simultaneous
+/// family-wise error budget for false certification anywhere in the grid. Returns
+/// the smallest `ef` for which
+/// <code>[conformal_recall_lower_bound](recalls, alpha_eff) ≥ target</code> (cheapest ANN that
 /// is *certified* to hit the budget). If none qualifies, returns the candidate with
 /// the highest certified bound and `meets_target = false`, so the caller always
 /// learns the best certifiable option instead of silently trusting a guess. Returns
@@ -167,16 +215,24 @@ pub fn certified_min_ef(
     target: f64,
     alpha: f64,
 ) -> Option<CertifiedEf> {
+    let mut unique: Vec<usize> = calibration.iter().map(|(ef, _)| *ef).collect();
+    unique.sort_unstable();
+    unique.dedup();
+    let candidate_count = unique.len();
+    let effective_alpha = simultaneous_candidate_alpha(alpha, candidate_count);
+
     let mut best: Option<CertifiedEf> = None;
     // Ascending ef so the FIRST that meets the target is the minimal (cheapest) one.
     let mut sorted: Vec<&(usize, Vec<f64>)> = calibration.iter().collect();
     sorted.sort_by_key(|(ef, _)| *ef);
     for (ef, recalls) in sorted {
-        let bound = conformal_recall_lower_bound(recalls, alpha);
+        let bound = conformal_recall_lower_bound(recalls, effective_alpha);
         let candidate = CertifiedEf {
             ef_search: *ef,
             certified_recall: bound,
             meets_target: bound >= target,
+            effective_alpha,
+            candidate_count,
         };
         if candidate.meets_target {
             return Some(candidate);
@@ -201,22 +257,32 @@ pub fn certified_min_ef(
 /// bound is a weaker (average) claim, it certifies a **cheaper** `ef` — recovering
 /// the speed the per-query bound conservatively gives up on a heavy-tailed but
 /// high-mean recall distribution. `certified_recall` on the returned [`CertifiedEf`]
-/// carries the certified mean lower bound. Returns `None` for empty `calibration`.
+/// carries the certified mean lower bound. The complete unique candidate grid uses
+/// the simultaneous per-candidate budget `delta_eff = delta / m`. Returns `None`
+/// for empty `calibration`.
 #[must_use]
 pub fn certified_min_ef_mean(
     calibration: &[(usize, Vec<f64>)],
     target: f64,
     delta: f64,
 ) -> Option<CertifiedEf> {
+    let mut unique: Vec<usize> = calibration.iter().map(|(ef, _)| *ef).collect();
+    unique.sort_unstable();
+    unique.dedup();
+    let candidate_count = unique.len();
+    let effective_alpha = simultaneous_candidate_alpha(delta, candidate_count);
+
     let mut best: Option<CertifiedEf> = None;
     let mut sorted: Vec<&(usize, Vec<f64>)> = calibration.iter().collect();
     sorted.sort_by_key(|(ef, _)| *ef);
     for (ef, recalls) in sorted {
-        let bound = mean_recall_lower_bound_bernstein(recalls, delta);
+        let bound = mean_recall_lower_bound_bernstein(recalls, effective_alpha);
         let candidate = CertifiedEf {
             ef_search: *ef,
             certified_recall: bound,
             meets_target: bound >= target,
+            effective_alpha,
+            candidate_count,
         };
         if candidate.meets_target {
             return Some(candidate);
@@ -249,13 +315,15 @@ pub struct EfCalibration {
 /// the caller supplies only `measure_recall(ef)`, which returns the per-query recall
 /// sample at that `ef` (e.g. ANN@ef vs bruteforce ground truth over a calibration
 /// query set), and this returns the cheapest `ef` whose certified lower bound meets
-/// `target` at confidence `1 − alpha`.
+/// `target` at simultaneous family-wise confidence `1 − alpha`.
 ///
 /// Because recall measurement is the expensive step (an ANN search *and* a bruteforce
 /// search per calibration query), candidates are tried in **ascending `ef`** and the
 /// sweep **short-circuits** the moment one certifies — so recall is never measured for
 /// `ef`s larger than the chosen one. `candidate_efs` is de-duplicated and sorted
-/// internally. Returns `None` only for an empty `candidate_efs`.
+/// internally. The union-bound denominator is the full unique grid size **before**
+/// short-circuiting, so lazily unmeasured candidates cannot inflate the effective
+/// per-candidate alpha. Returns `None` only for an empty `candidate_efs`.
 pub fn calibrate_certified_ef(
     candidate_efs: &[usize],
     mut measure_recall: impl FnMut(usize) -> Vec<f64>,
@@ -265,15 +333,19 @@ pub fn calibrate_certified_ef(
     let mut efs: Vec<usize> = candidate_efs.to_vec();
     efs.sort_unstable();
     efs.dedup();
+    let candidate_count = efs.len();
+    let effective_alpha = simultaneous_candidate_alpha(alpha, candidate_count);
     let mut sweep: Vec<CertifiedEf> = Vec::with_capacity(efs.len());
     let mut best: Option<CertifiedEf> = None;
     for ef in efs {
         let recalls = measure_recall(ef);
-        let bound = conformal_recall_lower_bound(&recalls, alpha);
+        let bound = conformal_recall_lower_bound(&recalls, effective_alpha);
         let candidate = CertifiedEf {
             ef_search: ef,
             certified_recall: bound,
             meets_target: bound >= target,
+            effective_alpha,
+            candidate_count,
         };
         sweep.push(candidate);
         if candidate.meets_target {
@@ -586,6 +658,172 @@ mod tests {
             .is_none()
         );
         assert_eq!(never, 0);
+    }
+
+    // ─── FS-055 simultaneous grid control ────────────────────────────
+
+    #[test]
+    fn simultaneous_alpha_is_exact_for_single_candidate_and_divides_for_grids() {
+        assert_eq!(simultaneous_candidate_alpha(0.1, 1), 0.1);
+        assert_eq!(simultaneous_candidate_alpha(0.1, 2), 0.05);
+        assert_eq!(simultaneous_candidate_alpha(0.1, 4), 0.025);
+        assert_eq!(simultaneous_candidate_alpha(0.1, 0), 0.0);
+        assert_eq!(simultaneous_candidate_alpha(0.0, 3), 0.0);
+        assert_eq!(simultaneous_candidate_alpha(1.0, 3), 0.0);
+        assert_eq!(simultaneous_candidate_alpha(f64::NAN, 3), 0.0);
+        // Extreme grids may underflow to zero. That outcome is conservative: the
+        // certificate constructors then return only the trivial zero lower bound.
+        assert_eq!(
+            simultaneous_candidate_alpha(f64::MIN_POSITIVE, usize::MAX),
+            0.0
+        );
+    }
+
+    #[test]
+    fn single_candidate_grid_preserves_the_unadjusted_bound_exactly() {
+        let recalls: Vec<f64> = (1..=99).map(|i| f64::from(i) / 100.0).collect();
+        let alpha = 0.10;
+        let direct = conformal_recall_lower_bound(&recalls, alpha);
+        let choice = certified_min_ef(&[(40usize, recalls)], 0.05, alpha).unwrap();
+        assert_eq!(choice.candidate_count, 1);
+        assert_eq!(choice.effective_alpha, alpha);
+        assert_eq!(choice.certified_recall, direct);
+    }
+
+    #[test]
+    fn larger_grid_tightens_the_required_recall_margin() {
+        // n=99 and alpha=0.10 give rank floor(0.10*100)=10 -> bound 0.10.
+        // A two-candidate grid halves alpha, giving rank floor(0.05*100)=5 ->
+        // bound 0.05. Thus a target of 0.08 is certified alone but not once a
+        // second grid candidate participates in the family-wise budget.
+        let ef40: Vec<f64> = (1..=99).map(|i| f64::from(i) / 100.0).collect();
+        let ef100 = vec![0.99; 99];
+        let alpha = 0.10;
+        let target = 0.08;
+
+        let single = calibrate_certified_ef(&[40], |_| ef40.clone(), target, alpha).unwrap();
+        assert!(single.chosen.meets_target);
+        assert_eq!(single.chosen.effective_alpha, alpha);
+        assert!((single.chosen.certified_recall - 0.10).abs() < 1e-12);
+
+        let grid = calibrate_certified_ef(
+            &[40, 100],
+            |ef| {
+                if ef == 40 {
+                    ef40.clone()
+                } else {
+                    ef100.clone()
+                }
+            },
+            target,
+            alpha,
+        )
+        .unwrap();
+        assert_eq!(grid.chosen.ef_search, 100);
+        assert_eq!(grid.sweep.len(), 2);
+        assert_eq!(grid.sweep[0].candidate_count, 2);
+        assert_eq!(grid.sweep[0].effective_alpha, alpha / 2.0);
+        assert!((grid.sweep[0].certified_recall - 0.05).abs() < 1e-12);
+        assert!(
+            !grid.sweep[0].meets_target,
+            "the same sample must fail the tighter simultaneous margin"
+        );
+    }
+
+    fn first_certified_index(
+        calibration: &[Vec<f64>],
+        target: f64,
+        per_candidate_alpha: f64,
+    ) -> Option<usize> {
+        calibration.iter().position(|recalls| {
+            conformal_recall_lower_bound(recalls, per_candidate_alpha) >= target
+        })
+    }
+
+    #[test]
+    fn grid_selection_simulation_controls_false_certification_fwer() {
+        // Borderline sub-target recall: most queries are perfect, but about 10%
+        // fall to 0.8 while the target is 0.95. Candidate columns are dependent
+        // through a shared per-row component plus independent candidate noise;
+        // Boole's inequality must not depend on that dependence structure.
+        let alpha = 0.5;
+        let candidate_count = 5;
+        let n = 50;
+        let target = 0.95;
+        let trials = 1_500;
+        let mut lcg = Lcg(0xf5_0055);
+        let mut corrected_false = 0usize;
+        let mut uncorrected_false = 0usize;
+
+        for _ in 0..trials {
+            let mut calibration = vec![vec![0.0; n]; candidate_count];
+            for row in 0..n {
+                let shared = lcg.unit();
+                for recalls in &mut calibration {
+                    let independent = lcg.unit();
+                    recalls[row] = if shared < 0.05 || independent < 0.05 {
+                        0.8
+                    } else {
+                        1.0
+                    };
+                }
+            }
+            let fresh_shared = lcg.unit();
+            let fresh: Vec<f64> = (0..candidate_count)
+                .map(|_| {
+                    let independent = lcg.unit();
+                    if fresh_shared < 0.05 || independent < 0.05 {
+                        0.8
+                    } else {
+                        1.0
+                    }
+                })
+                .collect();
+
+            let corrected_alpha = simultaneous_candidate_alpha(alpha, candidate_count);
+            if let Some(index) = first_certified_index(&calibration, target, corrected_alpha)
+                && fresh[index] < target
+            {
+                corrected_false += 1;
+            }
+            if let Some(index) = first_certified_index(&calibration, target, alpha)
+                && fresh[index] < target
+            {
+                uncorrected_false += 1;
+            }
+        }
+
+        #[allow(clippy::cast_precision_loss)]
+        let (corrected_rate, uncorrected_rate) = (
+            corrected_false as f64 / f64::from(trials),
+            uncorrected_false as f64 / f64::from(trials),
+        );
+        assert!(
+            corrected_rate <= alpha,
+            "corrected FWER {corrected_rate:.4} exceeds family alpha {alpha}"
+        );
+        assert!(
+            corrected_rate <= 0.25,
+            "deterministic simulation should sit comfortably below the union bound: {corrected_rate:.4}"
+        );
+        assert!(
+            corrected_rate < uncorrected_rate,
+            "union-bound correction should reduce false certifications: \
+             corrected={corrected_rate:.4} uncorrected={uncorrected_rate:.4}"
+        );
+    }
+
+    #[test]
+    fn lazy_short_circuit_charges_the_full_precommitted_grid() {
+        // Even though ef=40 certifies immediately and ef=100 is never measured,
+        // the returned metadata must charge a two-candidate family. Charging only
+        // the measured prefix would reintroduce the multiple-testing defect.
+        let cal = calibrate_certified_ef(&[40, 100], |_| vec![0.99; 300], 0.95, 0.10).unwrap();
+        assert!(cal.chosen.meets_target);
+        assert_eq!(cal.chosen.ef_search, 40);
+        assert_eq!(cal.sweep.len(), 1);
+        assert_eq!(cal.chosen.candidate_count, 2);
+        assert_eq!(cal.chosen.effective_alpha, 0.05);
     }
 
     /// The heuristic `estimate_recall` can be *over-optimistic* on a distribution

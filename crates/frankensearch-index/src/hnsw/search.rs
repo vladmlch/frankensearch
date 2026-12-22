@@ -503,8 +503,11 @@ impl HnswIndex {
     /// Measures this ANN index's recall@`k` against exact bruteforce
     /// ([`VectorIndex::search_top_k`]) over `calibration_queries`, and returns the
     /// smallest `ef` in `candidate_efs` whose split-conformal recall **lower bound**
-    /// is `≥ target` at confidence `1 − alpha` (distribution-free, finite-sample
-    /// valid; see [`crate::recall_certificate`]). If none qualifies, returns the
+    /// is `≥ target` at simultaneous family-wise confidence `1 − alpha` over the
+    /// complete unique candidate grid. The implementation uses the union-bound
+    /// per-candidate budget `alpha / |candidate_efs|` (after de-duplication),
+    /// including candidates never measured because of lazy short-circuiting;
+    /// see [`crate::recall_certificate`]. If none qualifies, returns the
     /// best-certifiable `ef` with `meets_target = false`.
     ///
     /// The exact top-k for each query is independent of `ef`, so it is computed
