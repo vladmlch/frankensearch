@@ -507,7 +507,7 @@ fn identified_queries_use_actual_bound_values_across_reopened_layouts_and_raw_ca
     const QUERY: &str = "find the quality document beyond the fast pool";
     asupersync::test_utils::run_test_with_cx(|cx| async move {
         for layout in ["stamped-v1", "exact-v2", "native-v2"] {
-            let index = query_admission_index(layout);
+            let (_fixture_dir, index) = query_admission_index(layout);
             for cached in [false, true] {
                 let fast = Arc::new(
                     query_admission_embedder("fast")
@@ -598,7 +598,7 @@ fn identified_query_response_refusals_cannot_score_or_hide_behind_lexical_result
     const QUERY: &str = "find the quality document beyond the fast pool";
     asupersync::test_utils::run_test_with_cx(|cx| async move {
         for layout in ["stamped-v1", "exact-v2", "native-v2"] {
-            let index = query_admission_index(layout);
+            let (_fixture_dir, index) = query_admission_index(layout);
             for tier in ["fast", "quality"] {
                 for cached in [false, true] {
                     for fault in [
@@ -736,7 +736,7 @@ fn identified_query_response_refusals_cannot_score_or_hide_behind_lexical_result
 fn query_producer_drift_during_suspension_refuses_late_success_and_failure() {
     asupersync::test_utils::run_test_with_cx(|cx| async move {
         for layout in ["stamped-v1", "exact-v2", "native-v2"] {
-            let index = query_admission_index(layout);
+            let (_fixture_dir, index) = query_admission_index(layout);
             for tier in ["fast", "quality"] {
                 for cached in [false, true] {
                     for provider_fails in [false, true] {
@@ -826,7 +826,7 @@ fn query_producer_drift_during_suspension_refuses_late_success_and_failure() {
 #[test]
 fn captured_quality_identity_cannot_change_in_the_initial_callback() {
     asupersync::test_utils::run_test_with_cx(|cx| async move {
-        let index = query_admission_index("exact-v2");
+        let (_fixture_dir, index) = query_admission_index("exact-v2");
         let fast = Arc::new(query_admission_embedder("fast"));
         let mut quality = query_admission_embedder("quality");
         let mut replacement = quality.identity.clone();
@@ -883,7 +883,7 @@ fn query_cancellation_after_bound_suspension_dominates_every_provider_outcome() 
                     BoundResponseAction::CancelAndReturnTypedError,
                 ] {
                     asupersync::test_utils::run_test_with_cx(|cx| async move {
-                        let index = query_admission_index(layout);
+                        let (_fixture_dir, index) = query_admission_index(layout);
                         let mut cancelled =
                             query_admission_embedder(tier).with_async_bound_response();
                         cancelled.bound_action = Some(action);
@@ -961,7 +961,7 @@ fn query_output_contracts_are_admitted_before_any_tier_or_cache_runs() {
                 "malformed",
                 "refused",
             ] {
-                let index = query_admission_index("exact-v2");
+                let (_fixture_dir, index) = query_admission_index("exact-v2");
                 let mut refused = query_admission_embedder(tier);
                 match fault {
                     "dimension" => refused.reported_dimension = Some(refused.vector.len() + 1),

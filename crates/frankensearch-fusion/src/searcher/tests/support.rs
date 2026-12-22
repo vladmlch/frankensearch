@@ -802,17 +802,10 @@ pub(super) fn artifact_binding(
     .expect("valid FSVI v2 binding")
 }
 
-pub(super) fn owner_backed_dir(label: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "frankensearch-ctzo-{label}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+pub(super) fn owner_backed_dir(
+    label: &str,
+) -> crate::strict_admission_test_support::StrictAdmissionTestDir {
+    crate::strict_admission_test_support::strict_admission_test_directory(&format!("ctzo-{label}"))
 }
 
 pub(super) fn write_v2_tier(
@@ -894,7 +887,12 @@ pub(super) fn owner_backed_two_tier_index(
 
 /// Reopen each production layout with independent 4D fast and 6D quality
 /// spaces. The quality-only document cannot be discovered by fast rescoring.
-pub(super) fn query_admission_index(layout: &str) -> Arc<TwoTierIndex> {
+pub(super) fn query_admission_index(
+    layout: &str,
+) -> (
+    crate::strict_admission_test_support::StrictAdmissionTestDir,
+    Arc<TwoTierIndex>,
+) {
     let dir = owner_backed_dir(layout);
     let fast_rows: &[(&str, &[f32])] = &[
         ("doc-a", &[1.0, 0.0, 0.0, 0.0]),
@@ -923,7 +921,7 @@ pub(super) fn query_admission_index(layout: &str) -> Arc<TwoTierIndex> {
         let index = TwoTierIndex::open(&dir, TwoTierConfig::default()).unwrap();
         assert!(index.fast_admitted_binding().is_none());
         assert!(!index.fast_embedder_revision().is_empty());
-        return Arc::new(index);
+        return (dir, Arc::new(index));
     }
     let fast_binding = artifact_binding("response-fast", 4, 79);
     let quality_binding = artifact_binding("response-quality", 6, 79);
@@ -945,7 +943,7 @@ pub(super) fn query_admission_index(layout: &str) -> Arc<TwoTierIndex> {
     } else {
         assert_eq!(layout, "exact-v2");
     }
-    Arc::new(index)
+    (dir, Arc::new(index))
 }
 
 pub(super) fn query_admission_embedder(tier: &str) -> IdentityCountingEmbedder {

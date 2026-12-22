@@ -454,7 +454,7 @@ fn index_dir_accessor() {
     let dir = temp_index_dir("accessor");
     let queue = make_queue(10);
     let (worker, _cache, _embedder) = make_worker(queue, &dir, 256);
-    assert_eq!(worker.index_dir(), dir.as_path());
+    assert_eq!(worker.index_dir(), dir.path());
 }
 
 #[test]

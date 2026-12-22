@@ -73,7 +73,9 @@ fn open(
 #[test]
 fn exact_cache_opens_both_tiers_and_reloads_the_retained_bindings() {
     run_test_with_cx(|cx| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::strict_admission_test_support::strict_admission_test_directory(
+            "admitted-v2-cache",
+        );
         let fast = binding("fast", 2, 5, 7);
         let quality = binding("quality", 3, 5, 7);
         write(&dir.path().join("fast.fsvi"), &fast, &["a", "b"], 0);
@@ -109,7 +111,9 @@ fn exact_cache_opens_both_tiers_and_reloads_the_retained_bindings() {
 #[test]
 fn selected_successor_updates_reload_contract_without_retargeting_old_readers() {
     run_test_with_cx(|cx| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::strict_admission_test_support::strict_admission_test_directory(
+            "admitted-v2-cache",
+        );
         let first = binding("fast", 2, 5, 7);
         let next = binding("fast", 2, 6, 8);
         let path = dir.path().join("fast.fsvi");
@@ -150,7 +154,9 @@ fn selected_successor_updates_reload_contract_without_retargeting_old_readers() 
 fn every_replace_entry_rejects_same_generation_content_or_coverage_changes() {
     run_test_with_cx(|cx| async move {
         for quality_changed in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = crate::strict_admission_test_support::strict_admission_test_directory(
+                "admitted-v2-cache",
+            );
             let fast = binding("fast", 2, 5, 7);
             let quality = binding("quality", 3, 5, 7);
             write(&dir.path().join("fast.fsvi"), &fast, &["a", "b"], 0);
@@ -194,7 +200,9 @@ fn every_replace_entry_rejects_same_generation_content_or_coverage_changes() {
 #[test]
 fn full_contract_drift_and_generation_regression_are_refused() {
     run_test_with_cx(|cx| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::strict_admission_test_support::strict_admission_test_directory(
+            "admitted-v2-cache",
+        );
         let original = binding("fast", 2, 5, 7);
         let path = dir.path().join("fast.fsvi");
         write(&path, &original, &["a"], 0);
@@ -258,7 +266,9 @@ fn full_contract_drift_and_generation_regression_are_refused() {
 #[test]
 fn required_quality_and_full_width_generation_are_checked_before_open() {
     run_test_with_cx(|cx| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::strict_admission_test_support::strict_admission_test_directory(
+            "admitted-v2-cache",
+        );
         let paths = TwoTierIndexPaths::new(dir.path().join("not-created-fast.fsvi"))
             .with_quality_index(dir.path().join("not-created-quality.fsvi"));
         let fast = binding("fast", 2, 5, 7);
@@ -298,7 +308,9 @@ fn required_quality_and_full_width_generation_are_checked_before_open() {
 #[test]
 fn a_v2_cache_cannot_be_downgraded_to_legacy_or_foreign_paths() {
     run_test_with_cx(|cx| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::strict_admission_test_support::strict_admission_test_directory(
+            "admitted-v2-cache",
+        );
         let original = binding("fast", 2, 5, 7);
         let path = dir.path().join("fast.fsvi");
         write(&path, &original, &["a"], 0);

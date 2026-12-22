@@ -2,7 +2,6 @@ use super::*;
 use frankensearch_core::ScoreSource;
 use frankensearch_core::generation::EmbeddingIdentityBundleV1;
 use frankensearch_index::{InMemoryTwoTierIndex, InMemoryVectorIndex};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 /// Bind one synthetic vector to an explicitly synthetic identity.
 ///
@@ -229,28 +228,10 @@ fn admitted_v2_default_product_preserves_exact_result_across_cache_states() {
     );
 }
 
-fn temp_dir(label: &str) -> std::path::PathBuf {
-    static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
-    for _ in 0..1024 {
-        let nonce = TEMP_NONCE.fetch_add(1, AtomicOrdering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "frankensearch-sync-dbp10-{label}-{}-{}-{nonce}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        match std::fs::create_dir(&dir) {
-            Ok(()) => return dir,
-            // Falling out of the match is the next attempt: this arm is the
-            // last statement in the loop body, so an explicit `continue`
-            // says nothing the control flow does not already say.
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => panic!("create unique temp dir: {error}"),
-        }
-    }
-    panic!("exhausted unique temp directory names")
+fn temp_dir(label: &str) -> crate::strict_admission_test_support::StrictAdmissionTestDir {
+    crate::strict_admission_test_support::strict_admission_test_directory(&format!(
+        "sync-dbp10-{label}"
+    ))
 }
 
 fn make_index() -> Arc<InMemoryTwoTierIndex> {

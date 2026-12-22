@@ -26,6 +26,9 @@ pub(super) use crate::cache::{IndexCache, SentinelFileDetector};
 pub(super) use crate::queue::{
     EmbeddingJob, EmbeddingQueue, EmbeddingQueueConfig, EmbeddingRequest, JobOutcome,
 };
+pub(super) use crate::strict_admission_test_support::{
+    StrictAdmissionTestDir, strict_admission_test_directory,
+};
 
 pub(super) use super::admission::{STAGED_V2_DIR_NAME, fingerprint_hex};
 pub(super) use super::{
@@ -284,18 +287,9 @@ pub(super) fn submit(queue: &EmbeddingQueue, doc_id: &str, text: &str) {
         .unwrap();
 }
 
-/// Create a temporary directory with a unique name.
-pub(super) fn temp_index_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "frankensearch-refresh-test-{label}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// Create a temporary directory suitable for strict v2 admission.
+pub(super) fn temp_index_dir(label: &str) -> StrictAdmissionTestDir {
+    strict_admission_test_directory(&format!("refresh-test-{label}"))
 }
 
 /// Seed an initial index on disk (required for `IndexCache::open`).
@@ -497,7 +491,12 @@ pub(super) fn v2_canonical_fixture(
     bundle: &EmbeddingIdentityBundleV1,
     rows: &[(&str, Vec<f32>)],
     sequence: u64,
-) -> (PathBuf, Arc<IndexCache>, FsviV2IdentityBinding, PathBuf) {
+) -> (
+    StrictAdmissionTestDir,
+    Arc<IndexCache>,
+    FsviV2IdentityBinding,
+    PathBuf,
+) {
     let dir = temp_index_dir(label);
     let cache = make_cache_with_fallback_seed(&dir, V2_DIM);
     let binding = v2_binding(bundle, sequence);
