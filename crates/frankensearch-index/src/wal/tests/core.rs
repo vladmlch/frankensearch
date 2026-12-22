@@ -1,7 +1,7 @@
 use frankensearch_core::SearchError;
 use half::f16;
 
-use super::super::io::{decode_vector, wal_entry_count};
+use super::super::io::{decode_vector, scan_wal_generation_and_valid_len, wal_entry_count};
 use super::super::*;
 use super::{make_entry, temp_wal_path};
 
@@ -320,6 +320,157 @@ fn crc_corrupted_batch_is_discarded() {
         "corrupted second batch should be discarded"
     );
     assert_eq!(loaded[0].doc_id, "doc-good");
+
+    std::fs::remove_file(&path).ok();
+}
+
+fn stale_live_main_error() -> SearchError {
+    SearchError::InvalidConfig {
+        field: "wal.compaction_gen".to_owned(),
+        value: "test-main.fsvi".to_owned(),
+        reason: "live main file generation/identity no longer matches this handle".to_owned(),
+    }
+}
+
+#[test]
+fn guarded_append_removes_fresh_file_when_locked_validation_fails() {
+    let path = temp_wal_path("guarded-fresh-refusal");
+    let dim = 4;
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let guard = || {
+        if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            Ok(())
+        } else {
+            Err(stale_live_main_error())
+        }
+    };
+
+    let error = append_wal_batch_with_live_main_guard(
+        &path,
+        &[make_entry("guarded-new", 1.0, dim)],
+        dim,
+        Quantization::F16,
+        7,
+        false,
+        &guard,
+    )
+    .expect_err("the in-lock live-main revalidation must refuse the append");
+    assert!(matches!(
+        error,
+        SearchError::InvalidConfig { ref field, .. } if field == "wal.compaction_gen"
+    ));
+    assert!(
+        !path.exists(),
+        "the uninitialized fresh sidecar must be removed before the refusal returns"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+fn guarded_append_rolls_back_existing_wal_when_final_validation_fails() {
+    let path = temp_wal_path("guarded-existing-rollback");
+    let dim = 4;
+    append_wal_batch(
+        &path,
+        &[make_entry("guarded-original", 1.0, dim)],
+        dim,
+        Quantization::F16,
+        7,
+        false,
+    )
+    .expect("original valid WAL batch");
+    let original_bytes = std::fs::read(&path).expect("read original WAL bytes");
+
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let guard = || {
+        if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+            Ok(())
+        } else {
+            Err(stale_live_main_error())
+        }
+    };
+    let error = append_wal_batch_with_live_main_guard(
+        &path,
+        &[make_entry("guarded-late", 2.0, dim)],
+        dim,
+        Quantization::F16,
+        7,
+        false,
+        &guard,
+    )
+    .expect_err("the final live-main validation must refuse the append");
+    assert!(matches!(
+        error,
+        SearchError::InvalidConfig { ref field, .. } if field == "wal.compaction_gen"
+    ));
+    assert_eq!(
+        std::fs::read(&path).expect("read rolled-back WAL"),
+        original_bytes,
+        "a late replacement witness must roll back the unacknowledged batch bytes"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn scan_generation_and_valid_len_matches_decoder_across_batches_and_corrupt_tail() {
+    let path = temp_wal_path("scan-valid-len");
+    let dim = 4;
+    let generation = 7;
+
+    append_wal_batch(
+        &path,
+        &[
+            make_entry("scan-a", 1.0, dim),
+            make_entry("scan-b", 2.0, dim),
+        ],
+        dim,
+        Quantization::F16,
+        generation,
+        false,
+    )
+    .expect("first scanned batch");
+    append_wal_batch(
+        &path,
+        &[make_entry("scan-c", 3.0, dim)],
+        dim,
+        Quantization::F16,
+        generation,
+        false,
+    )
+    .expect("second scanned batch");
+
+    let (loaded, decoded_generation, decoded_valid_len) =
+        read_wal(&path, dim, Quantization::F16).expect("decode complete WAL");
+    let (scanned_generation, scanned_valid_len) =
+        scan_wal_generation_and_valid_len(&path, dim, Quantization::F16)
+            .expect("scan complete WAL");
+    assert_eq!(loaded.len(), 3);
+    assert_eq!(scanned_generation, decoded_generation);
+    assert_eq!(scanned_valid_len, decoded_valid_len);
+    assert_eq!(
+        scanned_valid_len,
+        std::fs::metadata(&path).expect("metadata").len()
+    );
+
+    let mut data = std::fs::read(&path).expect("read complete WAL");
+    data.extend_from_slice(&BATCH_MAGIC);
+    data.extend_from_slice(&1_u32.to_le_bytes());
+    data.extend_from_slice(&[0xAA; 3]);
+    std::fs::write(&path, &data).expect("append truncated tail");
+
+    let (_, decoded_generation, decoded_valid_len) =
+        read_wal(&path, dim, Quantization::F16).expect("decode WAL with corrupt tail");
+    let (scanned_generation, scanned_valid_len) =
+        scan_wal_generation_and_valid_len(&path, dim, Quantization::F16)
+            .expect("scan WAL with corrupt tail");
+    assert_eq!(scanned_generation, decoded_generation);
+    assert_eq!(scanned_valid_len, decoded_valid_len);
+    assert!(
+        scanned_valid_len < std::fs::metadata(&path).expect("metadata").len(),
+        "the corrupt trailer must not be included in the valid prefix"
+    );
 
     std::fs::remove_file(&path).ok();
 }

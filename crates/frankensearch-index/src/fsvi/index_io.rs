@@ -25,8 +25,8 @@ use super::owner::ValidatedFsviBytes;
 use super::types::{
     FSVI_V2_VERSION, FSVI_VERSION, FsviAdmissionError, FsviInspection, FsviMapLock,
     FsviReindexReason, FsviReindexRequired, FsviUpgradeRequired, FsviV2IdentityBinding,
-    FsviV2IdentityMetadata, Quantization, RECORD_SIZE_BYTES, RecordEntry, VectorIndex,
-    VectorIndexData, VectorMetadata,
+    FsviV2IdentityMetadata, OpenedMainFileIdentity, Quantization, RECORD_SIZE_BYTES, RecordEntry,
+    VectorIndex, VectorIndexData, VectorMetadata,
 };
 
 pub(super) enum WalSidecarRewriteFailure {
@@ -181,6 +181,8 @@ impl VectorIndex {
         } else {
             File::open(path).map_err(SearchError::Io)?
         };
+        let opened_main_identity =
+            OpenedMainFileIdentity::from_metadata(&file.metadata().map_err(SearchError::Io)?);
         let acquired = Instant::now();
         let map_lock = if writer {
             file.try_lock().map_err(|error| {
@@ -356,6 +358,7 @@ impl VectorIndex {
             path: path.to_path_buf(),
             data,
             map_lock: Some(map_lock),
+            opened_main_identity: Some(opened_main_identity),
             metadata,
             records_offset,
             strings_offset,
@@ -569,6 +572,13 @@ impl VectorIndex {
         Ok(Self::peek_header_metadata(path)?.compaction_gen)
     }
 
+    pub(crate) fn peek_compaction_gen_and_opened_identity(
+        path: &Path,
+    ) -> SearchResult<(u8, OpenedMainFileIdentity)> {
+        let (metadata, identity) = Self::peek_header_metadata_with_identity(path)?;
+        Ok((metadata.compaction_gen, identity))
+    }
+
     /// Read the on-disk publication nonce of a published FSVI without opening
     /// it, with the same side-effect-free contract as
     /// [`Self::peek_compaction_gen`].
@@ -581,16 +591,56 @@ impl VectorIndex {
     }
 
     fn peek_header_metadata(path: &Path) -> SearchResult<VectorMetadata> {
+        Ok(Self::peek_header_metadata_with_identity(path)?.0)
+    }
+
+    fn peek_header_metadata_with_identity(
+        path: &Path,
+    ) -> SearchResult<(VectorMetadata, OpenedMainFileIdentity)> {
         use std::io::Read;
-        // The variable-length header (two u16-length strings + fixed fields +
-        // CRC) cannot exceed 256 KiB, so this prefix always suffices.
-        let file = File::open(path).map_err(SearchError::Io)?;
+
+        fn append_limited(
+            reader: &mut impl Read,
+            data: &mut Vec<u8>,
+            len: usize,
+        ) -> SearchResult<()> {
+            let limit = u64::try_from(len).unwrap_or(u64::MAX);
+            reader
+                .by_ref()
+                .take(limit)
+                .read_to_end(data)
+                .map_err(SearchError::Io)?;
+            Ok(())
+        }
+
+        let mut file = File::open(path).map_err(SearchError::Io)?;
+        let identity =
+            OpenedMainFileIdentity::from_metadata(&file.metadata().map_err(SearchError::Io)?);
+
+        // Read exactly the variable-length v1 header rather than a fixed large
+        // prefix: append validation performs this check on every batch. Short
+        // reads are still passed to `parse_header`, preserving its typed
+        // corruption errors instead of inventing a second header contract.
         let mut data = Vec::new();
-        file.take(256 * 1024)
-            .read_to_end(&mut data)
-            .map_err(SearchError::Io)?;
+        append_limited(&mut file, &mut data, 8)?;
+        if data.len() >= 8 {
+            let embedder_id_len = usize::from(u16::from_le_bytes([data[6], data[7]]));
+            append_limited(&mut file, &mut data, embedder_id_len)?;
+            let revision_len_offset = data.len();
+            append_limited(&mut file, &mut data, 2)?;
+            if data.len() == revision_len_offset + 2 {
+                let revision_len = usize::from(u16::from_le_bytes([
+                    data[revision_len_offset],
+                    data[revision_len_offset + 1],
+                ]));
+                append_limited(&mut file, &mut data, revision_len)?;
+            }
+            // dimension + quantization + reserved + record_count +
+            // vectors_offset + header_crc32.
+            append_limited(&mut file, &mut data, 28)?;
+        }
         let (metadata, _header_len) = parse_header(path, &data)?;
-        Ok(metadata)
+        Ok((metadata, identity))
     }
 
     /// Create a writer with explicit embedder revision and quantization.

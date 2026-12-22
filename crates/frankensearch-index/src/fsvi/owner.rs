@@ -848,6 +848,7 @@ impl ValidatedFsviBytes {
             path: PathBuf::from(OWNED_PATH),
             data: VectorIndexData::Immutable(Arc::clone(&bytes)),
             map_lock: None,
+            opened_main_identity: None,
             metadata,
             records_offset,
             strings_offset,

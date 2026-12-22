@@ -149,13 +149,12 @@ fn stage_quarantine_path(path: &Path) -> SearchResult<PathBuf> {
     })
 }
 
-fn parse_wal_bytes(
+fn parse_wal_header(
     data: &[u8],
     expected_dimension: usize,
     quantization: Quantization,
     path: &Path,
-) -> SearchResult<(Vec<WalEntry>, u8, u64)> {
-    // Header validation.
+) -> SearchResult<u8> {
     if data[..4] != WAL_MAGIC {
         return Err(wal_corrupted(path, "bad magic bytes"));
     }
@@ -185,6 +184,17 @@ fn parse_wal_bytes(
     if header_crc_stored != header_crc_computed {
         return Err(wal_corrupted(path, "header CRC mismatch"));
     }
+    Ok(compaction_gen)
+}
+
+fn parse_wal_bytes(
+    data: &[u8],
+    expected_dimension: usize,
+    quantization: Quantization,
+    path: &Path,
+) -> SearchResult<(Vec<WalEntry>, u8, u64)> {
+    let compaction_gen = parse_wal_header(data, expected_dimension, quantization, path)?;
+    let dimension = expected_dimension;
 
     // Parse batches.
     let mut entries = Vec::new();
@@ -212,12 +222,11 @@ fn parse_wal_bytes(
     Ok((entries, compaction_gen, cursor as u64))
 }
 
-fn parse_batch(
-    data: &[u8],
-    dimension: usize,
+fn walk_batch<'a>(
+    data: &'a [u8],
     vector_bytes: usize,
-    quantization: Quantization,
-) -> Result<(Vec<WalEntry>, usize), ()> {
+    mut visit_entry: impl FnMut(&'a [u8], &'a [u8]) -> Result<(), ()>,
+) -> Result<usize, ()> {
     if data.len() < 8 {
         return Err(());
     }
@@ -225,13 +234,7 @@ fn parse_batch(
         return Err(());
     }
     let entry_count = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
-
-    // Bound capacity to what the data can actually hold (minimum 2 bytes header
-    // + vector_bytes per entry) to prevent OOM from malicious entry_count values.
-    let min_entry_bytes = 2_usize.saturating_add(vector_bytes).max(1);
-    let max_possible = data.len().saturating_sub(8) / min_entry_bytes;
     let mut cursor: usize = 8;
-    let mut entries = Vec::with_capacity(entry_count.min(max_possible));
 
     for _ in 0..entry_count {
         if cursor.checked_add(2).is_none_or(|end| end > data.len()) {
@@ -247,23 +250,15 @@ fn parse_batch(
         {
             return Err(());
         }
-        let doc_id = std::str::from_utf8(&data[cursor..cursor + doc_id_len])
-            .map_err(|_| ())?
-            .to_owned();
+        let doc_id_bytes = &data[cursor..cursor + doc_id_len];
+        if std::str::from_utf8(doc_id_bytes).is_err() {
+            return Err(());
+        }
         cursor += doc_id_len;
 
-        let embedding = decode_vector(
-            &data[cursor..cursor + vector_bytes],
-            dimension,
-            quantization,
-        );
+        let embedding_bytes = &data[cursor..cursor + vector_bytes];
         cursor += vector_bytes;
-
-        entries.push(WalEntry {
-            doc_id_hash: crate::fnv1a_hash(doc_id.as_bytes()),
-            doc_id,
-            embedding,
-        });
+        visit_entry(doc_id_bytes, embedding_bytes)?;
     }
 
     // Verify batch CRC.
@@ -282,7 +277,66 @@ fn parse_batch(
     }
     cursor += 4;
 
-    Ok((entries, cursor))
+    Ok(cursor)
+}
+
+fn parse_batch(
+    data: &[u8],
+    dimension: usize,
+    vector_bytes: usize,
+    quantization: Quantization,
+) -> Result<(Vec<WalEntry>, usize), ()> {
+    let entry_count = if data.len() >= 8 {
+        u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize
+    } else {
+        0
+    };
+    // Bound capacity to what the data can actually hold (minimum 2 bytes header
+    // + vector_bytes per entry) to prevent OOM from malicious entry_count values.
+    let min_entry_bytes = 2_usize.saturating_add(vector_bytes).max(1);
+    let max_possible = data.len().saturating_sub(8) / min_entry_bytes;
+    let mut entries = Vec::with_capacity(entry_count.min(max_possible));
+    let batch_len = walk_batch(data, vector_bytes, |doc_id_bytes, embedding_bytes| {
+        let doc_id = std::str::from_utf8(doc_id_bytes)
+            .map_err(|_| ())?
+            .to_owned();
+        let embedding = decode_vector(embedding_bytes, dimension, quantization);
+        entries.push(WalEntry {
+            doc_id_hash: crate::fnv1a_hash(doc_id.as_bytes()),
+            doc_id,
+            embedding,
+        });
+        Ok(())
+    })?;
+    Ok((entries, batch_len))
+}
+
+/// Validate a WAL header and every complete batch frame without materializing
+/// the entries. Append paths only need the generation and durable prefix length;
+/// cloning every document id and embedding for that metadata is quadratic
+/// allocation/copying overhead on large sidecars.
+pub(super) fn scan_wal_generation_and_valid_len(
+    path: &Path,
+    expected_dimension: usize,
+    quantization: Quantization,
+) -> SearchResult<(u8, u64)> {
+    if !path.exists() {
+        return Ok((0, 0));
+    }
+    let data = std::fs::read(path)?;
+    if data.len() < WAL_HEADER_SIZE {
+        return Ok((0, 0));
+    }
+    let compaction_gen = parse_wal_header(&data, expected_dimension, quantization, path)?;
+    let vector_bytes = expected_dimension * quantization.bytes_per_element();
+    let mut cursor = WAL_HEADER_SIZE;
+    while cursor + 8 <= data.len() {
+        match walk_batch(&data[cursor..], vector_bytes, |_, _| Ok(())) {
+            Ok(batch_len) => cursor += batch_len,
+            Err(()) => break,
+        }
+    }
+    Ok((compaction_gen, cursor as u64))
 }
 
 pub(super) fn decode_vector(
@@ -419,6 +473,64 @@ fn rollback_failed_append(
     append_error.into()
 }
 
+fn validate_live_main_guard(
+    live_main_guard: Option<&dyn Fn() -> SearchResult<()>>,
+) -> SearchResult<()> {
+    if let Some(validate) = live_main_guard {
+        validate()?;
+    }
+    Ok(())
+}
+
+fn remove_unusable_fresh_wal(writer: WalWriterLock, wal_path: &Path) {
+    #[cfg(unix)]
+    {
+        match fs::remove_file(wal_path) {
+            Ok(()) => {
+                let _ = crate::sync_parent_directory(wal_path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => warn!(
+                path = %wal_path.display(),
+                %error,
+                "stale WAL append refusal could not remove its fresh sidecar"
+            ),
+        }
+        drop(writer);
+    }
+    #[cfg(not(unix))]
+    {
+        drop(writer);
+        if let Err(error) = fs::remove_file(wal_path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(
+                path = %wal_path.display(),
+                %error,
+                "stale WAL append refusal could not remove its fresh sidecar"
+            );
+        }
+    }
+}
+
+fn rollback_stale_guarded_append(
+    file: &fs::File,
+    pre_append_len: u64,
+    wal_path: &Path,
+    guard_error: SearchError,
+) -> SearchError {
+    if let Err(rollback_error) = file.set_len(pre_append_len).and_then(|()| file.sync_all()) {
+        return SearchError::InvalidConfig {
+            field: "wal.compaction_gen".to_owned(),
+            value: wal_path.display().to_string(),
+            reason: format!(
+                "live main-file validation failed after a WAL append; rollback to byte {pre_append_len} failed ({rollback_error})"
+            ),
+        };
+    }
+    guard_error
+}
+
 /// Append a batch of entries to the WAL file.
 ///
 /// If the WAL file does not exist, a header is written first.
@@ -431,6 +543,53 @@ pub(super) fn append_wal_batch(
     compaction_gen: u8,
     fsync: bool,
 ) -> SearchResult<()> {
+    append_wal_batch_impl(
+        wal_path,
+        entries,
+        dimension,
+        quantization,
+        compaction_gen,
+        fsync,
+        None,
+    )
+}
+
+/// Append through a caller-owned witness that the live main file still belongs
+/// to the generation held by this handle. The witness is checked before the
+/// sidecar is touched, again under the WAL writer lock before initialization or
+/// append-offset resolution, and once more before success is returned.
+pub(super) fn append_wal_batch_with_live_main_guard(
+    wal_path: &Path,
+    entries: &[WalEntry],
+    dimension: usize,
+    quantization: Quantization,
+    compaction_gen: u8,
+    fsync: bool,
+    live_main_guard: &dyn Fn() -> SearchResult<()>,
+) -> SearchResult<()> {
+    append_wal_batch_impl(
+        wal_path,
+        entries,
+        dimension,
+        quantization,
+        compaction_gen,
+        fsync,
+        Some(live_main_guard),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn append_wal_batch_impl(
+    wal_path: &Path,
+    entries: &[WalEntry],
+    dimension: usize,
+    quantization: Quantization,
+    compaction_gen: u8,
+    fsync: bool,
+    live_main_guard: Option<&dyn Fn() -> SearchResult<()>>,
+) -> SearchResult<()> {
+    validate_live_main_guard(live_main_guard)?;
+
     // Try to create a new WAL file atomically. If successful, we are the creator
     // and responsible for writing the header.
     let created = OpenOptions::new()
@@ -443,6 +602,10 @@ pub(super) fn append_wal_batch(
         Ok(file) => {
             let mut writer = acquire_wal_writer_lock(wal_path, file)?;
             created_fresh = true;
+            if let Err(error) = validate_live_main_guard(live_main_guard) {
+                remove_unusable_fresh_wal(writer, wal_path);
+                return Err(error);
+            }
             write_wal_header(&mut writer.file, dimension, quantization, compaction_gen)?;
             writer
         }
@@ -466,6 +629,12 @@ pub(super) fn append_wal_batch(
             // of this one is written.
             let mut writer = acquire_wal_writer_lock(wal_path, file)?;
             let existing_len = writer.file.metadata()?.len();
+            if let Err(error) = validate_live_main_guard(live_main_guard) {
+                if existing_len == 0 {
+                    remove_unusable_fresh_wal(writer, wal_path);
+                }
+                return Err(error);
+            }
             if existing_len < WAL_HEADER_SIZE as u64 {
                 // Empty or truncated file — the creator likely crashed before
                 // flushing the header. Truncate in-place and write a fresh
@@ -486,8 +655,8 @@ pub(super) fn append_wal_batch(
                 // way the dirent needs the same parent sync as a fresh create.
                 created_fresh = true;
             } else {
-                let (_, existing_generation, valid_len) =
-                    read_wal(wal_path, dimension, quantization)?;
+                let (existing_generation, valid_len) =
+                    scan_wal_generation_and_valid_len(wal_path, dimension, quantization)?;
                 if existing_generation != compaction_gen {
                     return Err(SearchError::InvalidConfig {
                         field: "wal.compaction_gen".to_owned(),
@@ -559,6 +728,19 @@ pub(super) fn append_wal_batch(
             #[cfg(unix)]
             crate::sync_parent_directory(wal_path)?;
         }
+    }
+
+    if let Err(error) = validate_live_main_guard(live_main_guard) {
+        if created_fresh {
+            remove_unusable_fresh_wal(writer, wal_path);
+            return Err(error);
+        }
+        return Err(rollback_stale_guarded_append(
+            &writer.file,
+            pre_append_len,
+            wal_path,
+            error,
+        ));
     }
 
     debug!(

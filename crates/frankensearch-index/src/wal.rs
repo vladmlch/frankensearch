@@ -76,6 +76,26 @@ pub(crate) fn append_wal_batch(
     )
 }
 
+pub(crate) fn append_wal_batch_with_live_main_guard(
+    wal_path: &Path,
+    entries: &[WalEntry],
+    dimension: usize,
+    quantization: Quantization,
+    compaction_gen: u8,
+    fsync: bool,
+    live_main_guard: &dyn Fn() -> SearchResult<()>,
+) -> SearchResult<()> {
+    io::append_wal_batch_with_live_main_guard(
+        wal_path,
+        entries,
+        dimension,
+        quantization,
+        compaction_gen,
+        fsync,
+        live_main_guard,
+    )
+}
+
 #[cfg(test)]
 pub(crate) fn fail_next_wal_append_write_after(bytes_before_error: usize) {
     io::fail_next_append_write_after(bytes_before_error);

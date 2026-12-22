@@ -381,6 +381,70 @@ fn install_replacement_with_carried_generation_supersedes_stale_wal() {
     std::fs::remove_file(&path).ok();
 }
 
+/// A writer handle retains its exclusive flock on the replaced inode, so the
+/// generation-qualified sidecar check is the only thing preventing it from
+/// recreating a WAL for the superseded main file. This regression reproduces
+/// the replacement window deterministically: no sidecar may exist after the
+/// replacement, and the stale handle must fail closed before `create_new`.
+#[test]
+fn stale_handle_append_after_replacement_fails_without_creating_wal() {
+    let path = temp_index_path("stale-handle-fresh-wal");
+    let mut writer = VectorIndex::create(&path, "old", 4).expect("writer");
+    writer
+        .write_record("main-old", &[1.0, 0.0, 0.0, 0.0])
+        .expect("write old main");
+    writer.finish().expect("finish old main");
+
+    let mut stale = VectorIndex::open(&path).expect("open original generation");
+    stale
+        .append("wal-old", &[0.0, 1.0, 0.0, 0.0])
+        .expect("append original-generation WAL record");
+    let wal_path = wal::wal_path_for(&path);
+    assert!(wal_path.exists());
+
+    let replacement_path = path.with_extension("replacement");
+    let destination_generation =
+        VectorIndex::peek_compaction_gen(&path).expect("peek destination generation");
+    let mut replacement_writer = VectorIndex::create(&replacement_path, "new", 4)
+        .expect("replacement writer")
+        .with_generation(next_generation(destination_generation));
+    replacement_writer
+        .write_record("main-new", &[0.0, 0.0, 1.0, 0.0])
+        .expect("write replacement record");
+    replacement_writer.finish().expect("finish replacement");
+    let installed = VectorIndex::install_replacement(&path, &replacement_path)
+        .expect("carried-generation replacement installs");
+    assert!(
+        !wal_path.exists(),
+        "replacement publication must remove the superseded sidecar"
+    );
+
+    let refusal = stale.append("post-replacement", &[0.0, 0.0, 0.0, 1.0]);
+    let Err(SearchError::InvalidConfig { field, reason, .. }) = refusal else {
+        panic!("stale handle append must fail closed, got {refusal:?}");
+    };
+    assert_eq!(field, "wal.compaction_gen");
+    assert!(
+        reason.contains("generation/identity"),
+        "refusal must identify the stale live-main witness: {reason}"
+    );
+    assert!(
+        !wal_path.exists(),
+        "stale append must not recreate a sidecar for the superseded generation"
+    );
+    assert_eq!(
+        stale.wal_record_count(),
+        1,
+        "failed stale append must not mutate the handle's resident WAL state"
+    );
+    assert_eq!(installed.record_count(), 1);
+
+    drop(stale);
+    drop(installed);
+    std::fs::remove_file(&path).ok();
+    std::fs::remove_file(&wal_path).ok();
+}
+
 #[test]
 fn writer_reopen_invalidates_stale_generation_parity_sidecar() {
     let path = temp_index_path("stale-generation-fec-reopen");

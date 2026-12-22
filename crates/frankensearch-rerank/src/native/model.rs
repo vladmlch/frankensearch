@@ -50,28 +50,38 @@ fn embedding_numeric_error(source: impl Into<String>) -> SearchError {
 
 /// Normalize an embedding in place after proving the operation cannot publish a
 /// non-finite component. Finite zero/degenerate vectors retain the registered
-/// producer's unchanged-zero behavior; NaN, infinity, or f32 accumulation
-/// overflow is a producer failure rather than a vector.
+/// producer's unchanged-zero behavior; NaN, infinity, or numeric overflow is a
+/// producer failure rather than a vector. The norm is accumulated in f64 so
+/// squaring a tiny-but-finite f32 cannot underflow to a false zero norm.
+#[allow(clippy::cast_possible_truncation)]
 pub(super) fn normalize_finite_embedding(vector: &mut [f32]) -> SearchResult<()> {
-    let mut norm_sq = 0.0f32;
+    let mut norm_sq = 0.0f64;
     for (dimension, &value) in vector.iter().enumerate() {
         if !value.is_finite() {
             return Err(embedding_numeric_error(format!(
                 "native encoder produced non-finite embedding component at dimension {dimension}: {value}"
             )));
         }
-        norm_sq += value * value;
+        let widened = f64::from(value);
+        norm_sq += widened * widened;
     }
     if !norm_sq.is_finite() {
         return Err(embedding_numeric_error(
-            "native encoder embedding L2 norm accumulation overflowed finite f32 range",
+            "native encoder embedding L2 norm accumulation overflowed finite f64 range",
         ));
     }
     let norm = norm_sq.sqrt();
     if norm > 0.0 {
-        let inv = 1.0 / norm;
+        for (dimension, &value) in vector.iter().enumerate() {
+            let scaled = (f64::from(value) / norm) as f32;
+            if !scaled.is_finite() {
+                return Err(embedding_numeric_error(format!(
+                    "native encoder normalized embedding component at dimension {dimension} is not finite in f32"
+                )));
+            }
+        }
         for value in vector {
-            *value *= inv;
+            *value = (f64::from(*value) / norm) as f32;
         }
     }
     Ok(())

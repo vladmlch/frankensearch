@@ -689,6 +689,42 @@ impl Deref for VectorIndexData {
     }
 }
 
+/// Device/inode identity of the main-file inode a path-opened handle mapped.
+///
+/// The compaction generation is the logical generation authority; this inode
+/// witness distinguishes a same-generation value reached after enough u8
+/// generation wraparounds from the file the handle actually opened. Non-Unix
+/// targets cannot provide that witness through the portable metadata API, so
+/// both sides collapse to zero and the generation check remains the authority
+/// there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenedMainFileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+impl OpenedMainFileIdentity {
+    pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            Self {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+            Self {
+                device: 0,
+                inode: 0,
+            }
+        }
+    }
+}
+
 /// The OS lock retained for the complete lifetime of an FSVI mapping.
 ///
 /// A shared lock accompanies every read-only mapping; a mutable mapping is
@@ -792,6 +828,7 @@ pub struct VectorIndex {
     // following guard explicitly releases its lock. Do not reorder these.
     pub(crate) data: VectorIndexData,
     pub(crate) map_lock: Option<FsviMapLock>,
+    pub(crate) opened_main_identity: Option<OpenedMainFileIdentity>,
     pub(crate) metadata: VectorMetadata,
     pub(crate) records_offset: usize,
     pub(crate) strings_offset: usize,

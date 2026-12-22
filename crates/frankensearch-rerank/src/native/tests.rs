@@ -41,10 +41,18 @@ fn native_embedding_normalization_preserves_finite_and_zero_contracts() {
     super::model::normalize_finite_embedding(&mut zero)
         .expect("finite zero vector remains in the registered degenerate contract");
     assert_eq!(zero, vec![0.0; 4]);
+
+    let mut tiny = vec![1e-23, 1e-23];
+    super::model::normalize_finite_embedding(&mut tiny)
+        .expect("tiny finite components must not underflow the norm to zero");
+    assert!((tiny[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-7);
+    assert!((tiny[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-7);
+    let unit_norm = tiny.iter().map(|value| value * value).sum::<f32>().sqrt();
+    assert!((unit_norm - 1.0).abs() < 1e-6);
 }
 
 #[test]
-fn native_embedding_normalization_rejects_non_finite_or_overflowing_output() {
+fn native_embedding_normalization_rejects_non_finite_and_handles_extreme_finite_output() {
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let mut vector = vec![1.0, bad, -1.0];
         let original_bits = vector
@@ -63,21 +71,12 @@ fn native_embedding_normalization_rejects_non_finite_or_overflowing_output() {
         );
     }
 
-    let mut overflowing = vec![f32::MAX, f32::MAX];
-    let original_bits = overflowing
-        .iter()
-        .map(|value| value.to_bits())
-        .collect::<Vec<_>>();
-    let error = super::model::normalize_finite_embedding(&mut overflowing)
-        .expect_err("overflowing output must be a typed embedding error");
-    assert!(matches!(error, SearchError::EmbeddingFailed { .. }));
-    assert_eq!(
-        overflowing
-            .iter()
-            .map(|value| value.to_bits())
-            .collect::<Vec<_>>(),
-        original_bits
-    );
+    let mut extreme = vec![f32::MAX, f32::MAX];
+    super::model::normalize_finite_embedding(&mut extreme)
+        .expect("f64 accumulation keeps large finite components inside the producer contract");
+    assert!(extreme.iter().all(|value| value.is_finite()));
+    assert!((extreme[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-7);
+    assert!((extreme[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-7);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -20,8 +20,9 @@ use super::codec::{
     write_vector_slab_v2,
 };
 use super::types::{
-    FsviRecordFlags, FsviV2IdentityBinding, Quantization, RECORD_FLAG_TOMBSTONE, RECORD_SIZE_BYTES,
-    RecordEntry, TOMBSTONE_VACUUM_THRESHOLD, VECTOR_ALIGN_BYTES, VacuumStats, VectorIndex,
+    FsviRecordFlags, FsviV2IdentityBinding, OpenedMainFileIdentity, Quantization,
+    RECORD_FLAG_TOMBSTONE, RECORD_SIZE_BYTES, RecordEntry, TOMBSTONE_VACUUM_THRESHOLD,
+    VECTOR_ALIGN_BYTES, VacuumStats, VectorIndex,
 };
 
 impl VectorIndex {
@@ -332,6 +333,25 @@ impl VectorIndex {
         self.append_batch_impl(entries)
     }
 
+    fn validate_live_main_file_state(
+        path: &Path,
+        expected_generation: u8,
+        expected_identity: Option<OpenedMainFileIdentity>,
+    ) -> SearchResult<()> {
+        let (live_generation, live_identity) = Self::peek_compaction_gen_and_opened_identity(path)?;
+        let identity_matches = expected_identity.is_none_or(|expected| expected == live_identity);
+        if live_generation != expected_generation || !identity_matches {
+            return Err(SearchError::InvalidConfig {
+                field: "wal.compaction_gen".to_owned(),
+                value: path.display().to_string(),
+                reason: format!(
+                    "live main file generation/identity no longer matches this handle (expected generation {expected_generation}, found generation {live_generation}); refusing to create or mutate a WAL across an index replacement"
+                ),
+            });
+        }
+        Ok(())
+    }
+
     fn append_batch_impl(&mut self, entries: &[(String, Vec<f32>)]) -> SearchResult<()> {
         self.ensure_legacy_mutation_format("append_batch")?;
         if entries.is_empty() {
@@ -391,13 +411,20 @@ impl VectorIndex {
         // is safe at every cut point because `open` deduplicates duplicate
         // WAL doc IDs with last-wins semantics.
         let wal_path = wal::wal_path_for(&self.path);
-        wal::append_wal_batch(
+        let expected_generation = self.metadata.compaction_gen;
+        let expected_identity = self.opened_main_identity;
+        let main_path = &self.path;
+        let live_main_guard = move || {
+            Self::validate_live_main_file_state(main_path, expected_generation, expected_identity)
+        };
+        wal::append_wal_batch_with_live_main_guard(
             &wal_path,
             &wal_entries,
             self.dimension(),
             self.quantization(),
-            next_generation(self.metadata.compaction_gen),
+            next_generation(expected_generation),
             self.wal_config.fsync_on_write,
+            &live_main_guard,
         )?;
 
         // Supersede older resident copies in memory, then admit the new
@@ -876,6 +903,7 @@ impl VectorIndex {
         // The new mapping must retain the new inode's lock. Replacing data
         // first destroys the old mapping before releasing its former lock.
         self.map_lock = reloaded.map_lock;
+        self.opened_main_identity = reloaded.opened_main_identity;
         self.metadata = reloaded.metadata;
         self.records_offset = reloaded.records_offset;
         self.strings_offset = reloaded.strings_offset;
