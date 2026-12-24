@@ -1417,6 +1417,7 @@ dependencies = [
  "criterion",
  "frankenhnsw",
  "frankensearch-core",
+ "frankensearch-mmap",
  "half",
  "libc",
  "memmap2",
@@ -1450,6 +1451,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "frankensearch-mmap"
+version = "0.4.0"
+dependencies = [
+ "memmap2",
+ "tempfile",
+]
+
+[[package]]
 name = "frankensearch-quill"
 version = "0.4.1"
 dependencies = [
@@ -1462,8 +1471,8 @@ dependencies = [
  "crc32fast",
  "criterion",
  "frankensearch-core",
- "frankensearch-index",
  "frankensearch-lexical",
+ "frankensearch-mmap",
  "rayon",
  "rustix 1.1.5",
  "same-file",
