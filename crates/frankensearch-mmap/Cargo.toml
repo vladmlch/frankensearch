@@ -1,0 +1,17 @@
+[package]
+name = "frankensearch-mmap"
+version = "0.4.0"
+description = "Shared immutable file-mapping facade for frankensearch"
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+memmap2 = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

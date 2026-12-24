@@ -18,6 +18,7 @@ bench-internals = ["frankensearch-core/bench-internals"]
 
 [dependencies]
 frankensearch-core = { workspace = true }
+frankensearch-mmap = { workspace = true }
 half = { workspace = true }
 wide = { workspace = true }
 bytemuck = "1"

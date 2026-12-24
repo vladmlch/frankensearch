@@ -75,7 +75,7 @@ pub use execution::{
     try_build_snippet_generator,
 };
 pub use index::TantivyIndex;
-#[cfg(feature = "bench-internals")]
+#[cfg(any(feature = "bench-internals", feature = "tantivy-oracle"))]
 pub use tokenizer::default_tokenizer_for_bench;
 pub use types::{
     LexicalDocHit, LexicalHit, LexicalIdHit, LexicalSearchResult, QueryExplanation, SnippetConfig,

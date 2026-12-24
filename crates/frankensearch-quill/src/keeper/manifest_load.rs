@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-use frankensearch_index::mapped_file::ReadOnlyMappedFile;
+use frankensearch_mmap::ReadOnlyMappedFile;
 
 use crate::schema::SchemaDescriptor;
 use crate::segment::SegmentReader;

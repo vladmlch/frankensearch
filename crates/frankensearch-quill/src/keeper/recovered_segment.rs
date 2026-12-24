@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwap;
 use frankensearch_core::DocId;
-use frankensearch_index::mapped_file::ReadOnlyMappedFile;
+use frankensearch_mmap::ReadOnlyMappedFile;
 
 use crate::error::QuillError;
 use crate::grimoire::{

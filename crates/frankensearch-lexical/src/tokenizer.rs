@@ -112,7 +112,7 @@ pub fn build_tokenizer() -> TextAnalyzer {
 }
 
 /// Return the production analyzer for a same-binary benchmark comparator.
-#[cfg(feature = "bench-internals")]
+#[cfg(any(feature = "bench-internals", feature = "tantivy-oracle"))]
 #[doc(hidden)]
 #[must_use]
 pub fn default_tokenizer_for_bench() -> TextAnalyzer {

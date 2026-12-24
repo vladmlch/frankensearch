@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use frankensearch_index::mapped_file::ReadOnlyMappedFile;
+use frankensearch_mmap::ReadOnlyMappedFile;
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
 use crate::error::QuillError;

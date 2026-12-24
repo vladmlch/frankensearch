@@ -136,34 +136,35 @@
 //!
 //! # Feature Flags
 //!
-//! | Feature      | Description                                            |
-//! |--------------|--------------------------------------------------------|
-//! | `hash`       | FNV-1a hash embedder (default, zero dependencies)      |
-//! | `model2vec`  | potion-128M static embedder (fast tier, ~0.57ms)       |
-//! | `fastembed`  | MiniLM-L6-v2 ONNX embedder (quality tier, ~128ms)      |
-//! | `lexical`    | Native Quill production lexical backend                |
-//! | `quill`      | Native Quill lexical engine and builder integration     |
-//! | `lexical-tantivy` | Explicit Tantivy oracle/comparator surface       |
-//! | `cass-compat` | External CASS schema-v8 Tantivy-format interoperability |
-//! | `rerank`     | `FlashRank` cross-encoder reranking                    |
-//! | `ann`        | HNSW approximate nearest-neighbor index                |
-//! | `download`   | Model auto-download from `HuggingFace` via asupersync  |
-//! | `storage`    | `FrankenSQLite` document metadata + embedding queue     |
-//! | `durability` | `RaptorQ` self-healing for persistent index artifacts   |
-//! | `fts5`       | Enables `FrankenSQLite` FTS5 lexical backend wiring     |
-//! | `semantic`   | `hash` + `model2vec` + `fastembed`                     |
-//! | `hybrid`     | `semantic` + `lexical`                                 |
-//! | `persistent` | `hybrid` + `storage`                                   |
-//! | `durable`    | `persistent` + `durability`                            |
-//! | `full`       | `durable` + `rerank` + `ann` + `download`             |
-//! | `full-fts5`  | `full` + `fts5`                                        |
+//! | Feature | Description |
+//! |---------|-------------|
+//! | `hash` | FNV-1a hash embedder (default, zero external model deps) |
+//! | `model2vec` | potion-128M static embedder (fast tier, ~0.57ms) |
+//! | `fastembed` | MiniLM-L6-v2 ONNX embedder (quality tier, ~128ms) |
+//! | `lexical` | Alias for `quill` (native Quill production lexical backend) |
+//! | `quill` | Native Quill lexical engine and builder integration |
+//! | `lexical-tantivy` | Explicit Tantivy oracle/comparator surface |
+//! | `cass-compat` | External CASS schema-v8 Tantivy-format interoperability (`lexical-tantivy`) |
+//! | `graph` | Graph-augmented fusion support (`frankensearch-fusion/graph`) |
+//! | `rerank` | Native cross-encoder reranking (`frankensearch-rerank/native` + fusion) |
+//! | `native` | Alias enabling `frankensearch-rerank/native` + fusion reranking |
+//! | `fastembed-reranker` | Optional `FastEmbed` reranker backend (`rerank` + `fastembed-reranker`) |
+//! | `ann` | HNSW approximate nearest-neighbor index |
+//! | `download` | Model auto-download from `HuggingFace` via asupersync |
+//! | `api` | Remote embedding API client support via asupersync TLS |
+//! | `semantic` | `hash` + `model2vec` + `fastembed` |
+//! | `hybrid` | `semantic` + `lexical` |
+//! | `full` | `hybrid` + `rerank` + `ann` + `download` + `graph` + `api` |
+//! | `bench-internals` | Dev-only paired-sampler benchmark helpers (`frankensearch-core/bench-internals`) |
+//! | `pruning-conformance` | Dev-only scorer diagnostics (`quill` + `lexical-tantivy` + oracle) |
+//! | `cass-equivalence` | Dev-only Quill vs Tantivy comparator (`quill` + `cass-compat` + `tempfile`) |
 //!
 //! ## Recommended Feature Combinations
 //!
 //! - **Development/testing:** `default` (hash only, no downloads)
 //! - **Production semantic:** `semantic` + `download`
-//! - **Persistent hybrid search:** `persistent`
-//! - **Maximum durability:** `durable` or `full`
+//! - **Hybrid search:** `hybrid`
+//! - **Full stack:** `full`
 //!
 //! # Async Runtime
 //!

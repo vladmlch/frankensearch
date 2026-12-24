@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/frankensearch-core",
+    "crates/frankensearch-mmap",
     "crates/frankensearch-embed",
     "crates/frankensearch-index",
     "crates/frankensearch-lexical",
@@ -12,6 +13,7 @@ members = [
 ]
 default-members = [
     "crates/frankensearch-core",
+    "crates/frankensearch-mmap",
     "crates/frankensearch-embed",
     "crates/frankensearch-index",
     "crates/frankensearch-lexical",
@@ -30,6 +32,7 @@ rust-version = "1.95"
 [workspace.dependencies]
 # Internal crates
 frankensearch-core = { version = "0.4.0", path = "crates/frankensearch-core" }
+frankensearch-mmap = { version = "0.4.0", path = "crates/frankensearch-mmap" }
 frankensearch-embed = { version = "0.4.0", path = "crates/frankensearch-embed", default-features = false }
 frankensearch-index = { version = "0.4.0", path = "crates/frankensearch-index" }
 frankensearch-lexical = { version = "0.4.0", path = "crates/frankensearch-lexical" }

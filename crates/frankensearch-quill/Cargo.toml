@@ -43,8 +43,8 @@ tantivy-oracle = [
 # of split Git/path and registry copies. `cargo package` still normalizes the
 # inherited entries into versioned registry manifests for crates.io publication.
 frankensearch-core = { workspace = true }
-frankensearch-index = { workspace = true }
-frankensearch-lexical = { workspace = true, optional = true, features = ["bench-internals"] }
+frankensearch-mmap = { workspace = true }
+frankensearch-lexical = { workspace = true, optional = true }
 asupersync = { workspace = true }
 arc-swap = { workspace = true }
 wide = { workspace = true }
