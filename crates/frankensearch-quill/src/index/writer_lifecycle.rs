@@ -982,7 +982,7 @@ impl QuillWriterState {
         if !scalar_retry_pending
             && self.has_uncommitted_changes()
             && !self.has_active_deltas()
-            && self.batch_replaces_published_document(cx, documents)?
+            && self.batch_replaces_existing_document(cx, documents)?
         {
             // Refuse a malformed batch BEFORE publishing anything. Publication
             // is a side effect of accepting this call, so a batch that
@@ -1123,6 +1123,21 @@ impl QuillWriterState {
     /// deciding to publish pending work — a batch that turns out to replace
     /// nothing leaves the writer exactly as it found it, so ordinary
     /// accumulate-before-commit is unaffected.
+    fn batch_replaces_existing_document(
+        &self,
+        cx: &Cx,
+        documents: IngestBatch<'_>,
+    ) -> Result<bool, QuillIndexError> {
+        self.authority_snapshot()?;
+        for document in documents {
+            check_cancel(cx, "upsert replacement probe")?;
+            if self.uncommitted_ids.contains(document.id()) {
+                return Ok(true);
+            }
+        }
+        self.batch_replaces_published_document(cx, documents)
+    }
+
     fn batch_replaces_published_document(
         &self,
         cx: &Cx,
