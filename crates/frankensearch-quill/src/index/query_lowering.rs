@@ -79,6 +79,7 @@ pub(super) fn validate_query_lowering(
             count: query.node_count(),
         })?;
     pending.push((query.root_id(), inherited_boost));
+    let mut checked_phrase_capabilities = false;
     while let Some((node_id, inherited_boost)) = pending.pop() {
         match query.node(node_id) {
             QueryNode::Empty | QueryNode::All => {}
@@ -111,7 +112,10 @@ pub(super) fn validate_query_lowering(
                     // Capability errors take precedence over operator refinements:
                     // slop and phrase-prefix queries also consume positions, so a
                     // positionless schema must receive the same typed failure.
-                    validate_index_capabilities(query, schema)?;
+                    if !checked_phrase_capabilities {
+                        validate_index_capabilities(query, schema)?;
+                        checked_phrase_capabilities = true;
+                    }
                     if terms
                         .windows(2)
                         .any(|pair| pair[0].position > pair[1].position)
