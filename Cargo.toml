@@ -54,7 +54,7 @@ frankensearch-quill = { version = "0.4.1", path = "crates/frankensearch-quill" }
 # the earlier 0.4.11 driver drained queued shadow work before block_on returned
 # (bd-dsbym). A dependency bump alone is not evidence that contract holds.
 asupersync = { version = "0.5.0", default-features = false, features = ["proc-macros"] }
-arc-swap = "=1.9.2"
+arc-swap = "=1.9.5"
 
 # Descriptor-relative generation-root admission. Keep the syscall surface
 # explicit so unsupported targets compile without pulling platform code in.
