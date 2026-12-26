@@ -172,7 +172,7 @@ impl QuillReader {
         if let Some(profile) = profile {
             profile.bind_fanout_eligibility(fanout_eligible)?;
         }
-        let fan_out = fanout_eligible && !metering;
+        let fan_out = fanout_eligible && !metering && !self.serial_queries;
         #[cfg(feature = "pruning-conformance")]
         let fan_out = fan_out
             && pruning_trace.is_none_or(|trace| trace.cancellation_arm_generation().is_none());
@@ -614,7 +614,7 @@ impl QuillReader {
             .iter()
             .map(|segment| u64::from(segment.doc_count()))
             .sum();
-        let fan_out = sealed_segment_fanout(keeper.segments().len(), sealed_docs) && !metering;
+        let fan_out = sealed_segment_fanout(keeper.segments().len(), sealed_docs) && !metering && !self.serial_queries;
         self.collect_docids_sealed(
             cx,
             &checkpoint,

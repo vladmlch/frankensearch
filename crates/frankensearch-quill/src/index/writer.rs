@@ -409,6 +409,7 @@ impl QuillWriterState {
         Ok(Self {
             reader: QuillReader {
                 config,
+                serial_queries: false,
                 schema,
                 parser,
                 published_snapshot,

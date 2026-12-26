@@ -247,9 +247,15 @@ pub(super) struct ParallelBatchObservation {
 
 impl Default for ParallelBatchObservation {
     fn default() -> Self {
+        Self::with_pool_threads(rayon::current_num_threads())
+    }
+}
+
+impl ParallelBatchObservation {
+    pub(super) fn with_pool_threads(pool_threads: usize) -> Self {
         Self {
             run_seq: PARALLEL_INGEST_RUN_SEQ.fetch_add(1, Ordering::Relaxed),
-            pool_threads: rayon::current_num_threads(),
+            pool_threads,
             started_shards: AtomicUsize::new(0),
             completed_shards: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),

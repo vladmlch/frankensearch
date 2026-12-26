@@ -148,6 +148,7 @@ impl PreparsedQuillIndex {
         Ok(Self {
             reader: QuillReader {
                 config,
+                serial_queries: false,
                 schema,
                 parser: None,
                 published_snapshot,
@@ -234,6 +235,14 @@ impl PreparsedQuillIndex {
 }
 
 impl QuillSearchIndex {
+    /// Keep ranked searches and document collection on the calling thread.
+    /// Clones inherit this choice while previously cloned handles retain their own policy.
+    #[must_use]
+    pub fn with_serial_queries(mut self) -> Self {
+        self.reader.serial_queries = true;
+        self
+    }
+
     /// Open the latest published shipping-schema snapshot without acquiring the
     /// durable writer lease.
     ///
@@ -261,6 +270,7 @@ impl QuillSearchIndex {
             reader: QuillReader {
                 parser: Some(DefaultQueryParser::new(DEFAULT_SCHEMA)?),
                 config,
+                serial_queries: false,
                 schema: DEFAULT_SCHEMA,
                 published_snapshot,
                 publication_read_state,
@@ -314,6 +324,7 @@ impl QuillSearchIndex {
         Ok(Self {
             reader: QuillReader {
                 config,
+                serial_queries: false,
                 schema,
                 parser,
                 published_snapshot,

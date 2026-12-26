@@ -67,6 +67,8 @@ pub(super) struct PublicationReadPauseControl {
 #[derive(Clone)]
 pub(super) struct QuillReader {
     pub(super) config: QuillConfig,
+    // Local to this handle and the sessions it pins.
+    pub(super) serial_queries: bool,
     pub(super) schema: SchemaDescriptor,
     pub(super) parser: Option<DefaultQueryParser>,
     pub(super) published_snapshot: Arc<SnapshotPublisher>,

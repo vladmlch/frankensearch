@@ -614,12 +614,14 @@ impl QuillWriterState {
     ) -> Result<Option<ParallelIngestReceipt>, QuillIndexError> {
         let documents = admission.documents;
         let shard_count = self.shards.len();
+        // Reading Rayon's capacity outside a worker initializes its global
+        // pool. Neither of these routes can use it, even for a large batch.
+        if !replacement_ids.is_empty() || self.shard_router.is_deterministic() {
+            return Ok(None);
+        }
         let verified_pool_capacity = rayon::current_num_threads();
         let plan = plan_parallel_ingest(documents.len(), shard_count, verified_pool_capacity)?;
-        if !replacement_ids.is_empty()
-            || self.shard_router.is_deterministic()
-            || plan.route == ParallelIngestRoute::Serial
-        {
+        if plan.route == ParallelIngestRoute::Serial {
             return Ok(None);
         }
 
@@ -993,7 +995,14 @@ impl QuillWriterState {
             // active-delta, retry-required, empty-batch and admission refusals
             // all used to return before any observation existed and so emitted
             // nothing at all.
-            let observation = ParallelBatchObservation::default();
+            let observation = if self.shard_router.is_deterministic()
+                && matches!(&self.backend, IndexBackend::Durable(_))
+                && rayon::current_thread_index().is_none()
+            {
+                ParallelBatchObservation::with_pool_threads(1)
+            } else {
+                ParallelBatchObservation::default()
+            };
             let _observation_recorder = ParallelObservationRecorder {
                 span: ingest_span.clone(),
                 observation: &observation,
