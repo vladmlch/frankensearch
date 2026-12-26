@@ -120,8 +120,8 @@ struct AggregateDoc {
     template: ScoredResult,
     primary_index: String,
     primary_rank: usize,
-    primary_contribution: f32,
-    fused_score: f32,
+    primary_contribution: f64,
+    fused_score: FusionScore,
     /// Interned shard ids (rank in the sorted distinct-shard-name list) this doc
     /// appeared in. Was a `BTreeSet<String>` cloning a shard-name `String` on every
     /// `accumulate_doc` call (thousands per fuse); interning to integer ids and
@@ -129,6 +129,82 @@ struct AggregateDoc {
     /// Ids are the sorted-name rank, so sorting them ascending == sorting the names
     /// lexicographically (the `BTreeSet<String>` iteration order the output kept).
     appeared_in: Vec<u32>,
+}
+
+/// Keep ordinary f32 rounding (including ties) until an operation overflows.
+/// Once widened, compensation preserves small signed contributions between
+/// large opposing contributions instead of losing them during cancellation.
+#[derive(Debug, Clone)]
+enum FusionScore {
+    Narrow(f32),
+    Wide { sum: f64, correction: f64 },
+}
+
+impl FusionScore {
+    #[allow(clippy::cast_possible_truncation)] // Narrow only when the f32 operation stays finite.
+    fn add(&mut self, contribution: f64) {
+        if let Self::Narrow(value) = self {
+            let narrow = contribution as f32;
+            let sum = *value + narrow;
+            if sum.is_finite() {
+                *value = sum;
+                return;
+            }
+            *self = Self::Wide {
+                sum: f64::from(*value),
+                correction: 0.0,
+            };
+        }
+        let Self::Wide { sum, correction } = self else {
+            unreachable!("overflow promotes the accumulator");
+        };
+        let next = *sum + contribution;
+        *correction += if sum.abs() >= contribution.abs() {
+            (*sum - next) + contribution
+        } else {
+            (contribution - next) + *sum
+        };
+        *sum = next;
+    }
+
+    #[allow(clippy::cast_precision_loss)] // Preserve existing f32 count arithmetic until overflow.
+    fn scale(&mut self, count: usize) {
+        match self {
+            Self::Narrow(value) => {
+                let scaled = *value * count as f32;
+                if scaled.is_finite() {
+                    *value = scaled;
+                } else {
+                    *self = Self::Wide {
+                        sum: f64::from(*value) * count as f64,
+                        correction: 0.0,
+                    };
+                }
+            }
+            Self::Wide { sum, correction } => {
+                *sum *= count as f64;
+                *correction *= count as f64;
+            }
+        }
+    }
+
+    fn value(&self) -> f64 {
+        match *self {
+            Self::Narrow(value) => f64::from(value),
+            Self::Wide { sum, correction } => sum + correction,
+        }
+    }
+}
+
+/// Preserve the ordinary multiplication's rounded f32 value. Both inputs are
+/// finite at the call sites, so their exact wider product cannot overflow f64.
+fn weighted_contribution(weight: f32, score: f32) -> f64 {
+    let contribution = weight * score;
+    if contribution.is_finite() {
+        f64::from(contribution)
+    } else {
+        f64::from(weight) * f64::from(score)
+    }
 }
 
 /// A fused hit returned by federated search.
@@ -565,7 +641,7 @@ fn fuse_rrf(shards: &[ShardResult], k: f64) -> Vec<FederatedHit> {
         let shard_id = name_to_id[shard.name.as_str()];
 
         for (rank, hit) in shard.hits.iter().enumerate() {
-            let contribution = weight * rank_contribution(k, rank);
+            let contribution = weighted_contribution(weight, rank_contribution(k, rank));
             accumulate_doc(
                 &mut docs,
                 hit,
@@ -600,7 +676,7 @@ fn fuse_weighted(
         let raw_scores: Vec<f32> = shard.hits.iter().map(|hit| hit.score).collect();
         let normalized = normalize_scores_with_method(&raw_scores, normalization);
         for (rank, (hit, normalized_score)) in shard.hits.iter().zip(normalized).enumerate() {
-            let contribution = weight * normalized_score.max(0.0);
+            let contribution = weighted_contribution(weight, normalized_score.max(0.0));
             accumulate_doc(
                 &mut docs,
                 hit,
@@ -638,8 +714,8 @@ fn accumulate_doc(
     shard_name: &str,
     shard_id: u32,
     rank: usize,
-    contribution: f32,
-    primary_signal: f32,
+    contribution: f64,
+    primary_signal: f64,
 ) {
     let entry = docs.entry(hit.doc_id.to_string()).or_insert_with(|| {
         let mut template = hit.clone();
@@ -649,12 +725,12 @@ fn accumulate_doc(
             primary_index: shard_name.to_owned(),
             primary_rank: rank,
             primary_contribution: primary_signal,
-            fused_score: 0.0,
+            fused_score: FusionScore::Narrow(0.0),
             appeared_in: Vec::new(),
         }
     });
 
-    entry.fused_score += contribution;
+    entry.fused_score.add(contribution);
     // Push the interned id (deduped once at output). A shard contributes a given
     // doc at most once, so duplicates only arise from a shard with a repeated
     // doc_id — `into_ranked_hits` sort+dedups, matching the old `BTreeSet` semantics.
@@ -682,7 +758,7 @@ fn into_ranked_hits(
     names: &[&str],
     apply_comb_mnz: bool,
 ) -> Vec<FederatedHit> {
-    let mut output: Vec<FederatedHit> = docs
+    let mut output: Vec<(f64, FederatedHit)> = docs
         .drain()
         .map(|(_, mut aggregate)| {
             // Dedup the interned ids once here (the old `BTreeSet` deduped on
@@ -692,9 +768,14 @@ fn into_ranked_hits(
             aggregate.appeared_in.dedup();
             let appearance_count = aggregate.appeared_in.len();
             if apply_comb_mnz {
-                aggregate.fused_score *= appearance_count as f32;
+                aggregate.fused_score.scale(appearance_count);
             }
-            aggregate.template.score = aggregate.fused_score;
+            let score = aggregate.fused_score.value();
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                aggregate.template.score =
+                    score.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32;
+            }
             if appearance_count > 1 {
                 aggregate.template.source = ScoreSource::Hybrid;
             }
@@ -703,32 +784,57 @@ fn into_ranked_hits(
                 .iter()
                 .map(|&id| names[id as usize].to_owned())
                 .collect();
-            FederatedHit {
-                result: aggregate.template,
-                source_index: aggregate.primary_index,
-                source_rank: aggregate.primary_rank,
-                appeared_in,
-            }
+            (
+                score,
+                FederatedHit {
+                    result: aggregate.template,
+                    source_index: aggregate.primary_index,
+                    source_rank: aggregate.primary_rank,
+                    appeared_in,
+                },
+            )
         })
         .collect();
 
     // Unstable sort (no scratch alloc): the comparator is a strict total order
     // ending in a `doc_id` tiebreak, and `doc_id` is the unique map key, so no two
-    // entries compare Equal — identical output to a stable sort. Same bit-identical
-    // sibling fix as `blend_two_tier` / `rrf_fuse` (this cross-shard path is niche,
-    // not separately benched).
-    output.sort_unstable_by(|left, right| {
-        right
-            .result
-            .score
-            .total_cmp(&left.result.score)
+    // entries compare Equal — identical output to a stable sort.
+    output.sort_unstable_by(|(left_score, left), (right_score, right)| {
+        right_score
+            .total_cmp(left_score)
             .then(right.appeared_in.len().cmp(&left.appeared_in.len()))
             .then(left.source_rank.cmp(&right.source_rank))
             .then_with(|| left.result.doc_id.cmp(&right.result.doc_id))
     });
 
-    output
+    output.into_iter().map(|(_, hit)| hit).collect()
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod overflow_ranking_tests {
+    use super::*;
+
+    #[test]
+    fn fusion_score_preserves_order_and_cancellation_through_f32_overflow() {
+        let mut high = FusionScore::Narrow(0.0);
+        high.add(weighted_contribution(2.0, f32::MAX));
+        high.add(weighted_contribution(1.0, f32::MAX));
+
+        let mut mid = FusionScore::Narrow(0.0);
+        mid.add(weighted_contribution(2.0, f32::MAX));
+
+        assert!(high.value() > mid.value());
+        assert!(high.value().is_finite());
+
+        let mut cancel = FusionScore::Narrow(0.0);
+        cancel.add(f64::from(f32::MAX));
+        cancel.add(f64::from(f32::MAX));
+        cancel.add(1.5);
+        cancel.add(-f64::from(f32::MAX));
+        cancel.add(-f64::from(f32::MAX));
+        assert!((cancel.value() - 1.5).abs() < 1e-9);
+    }
+}
