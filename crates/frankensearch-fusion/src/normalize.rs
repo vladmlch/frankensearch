@@ -243,10 +243,11 @@ impl NqcDenseWeight {
     /// `beta <= 0` (or an empty sketch) returns the neutral `1.0`.
     #[must_use]
     pub fn dense_weight(&self, cv: f32, beta: f32, w_min: f32) -> f32 {
-        if beta <= 0.0 {
+        if !beta.is_finite() || beta <= 0.0 {
             return 1.0;
         }
-        (1.0 - beta * self.percentile(cv)).clamp(w_min.clamp(0.0, 1.0), 1.0)
+        let w_floor = if w_min.is_finite() { w_min.clamp(0.0, 1.0) } else { 0.0 };
+        (1.0 - beta * self.percentile(cv)).clamp(w_floor, 1.0)
     }
 }
 
@@ -475,7 +476,7 @@ impl AdaptiveNqcDenseWeight {
     /// observations; then records `cv` into the rolling sample and rebuilds the sketch when due.
     /// Returns the neutral `1.0` while disabled (`beta <= 0`) or during warm-up (empty sketch).
     pub fn weight_for_cv(&mut self, cv: f32) -> f32 {
-        if self.beta <= 0.0 {
+        if !self.beta.is_finite() || self.beta <= 0.0 {
             return 1.0;
         }
         let factor = self.sketch.dense_weight(cv, self.beta, self.w_min);

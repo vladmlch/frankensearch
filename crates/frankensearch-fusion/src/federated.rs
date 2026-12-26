@@ -640,7 +640,11 @@ fn fuse_rrf(shards: &[ShardResult], k: f64) -> Vec<FederatedHit> {
         let weight = shard.weight;
         let shard_id = name_to_id[shard.name.as_str()];
 
+        let mut shard_seen: ahash::AHashSet<&str> = ahash::AHashSet::with_capacity(shard.hits.len());
         for (rank, hit) in shard.hits.iter().enumerate() {
+            if !shard_seen.insert(hit.doc_id.as_str()) {
+                continue;
+            }
             let contribution = weighted_contribution(weight, rank_contribution(k, rank));
             accumulate_doc(
                 &mut docs,
@@ -675,7 +679,11 @@ fn fuse_weighted(
 
         let raw_scores: Vec<f32> = shard.hits.iter().map(|hit| hit.score).collect();
         let normalized = normalize_scores_with_method(&raw_scores, normalization);
+        let mut shard_seen: ahash::AHashSet<&str> = ahash::AHashSet::with_capacity(shard.hits.len());
         for (rank, (hit, normalized_score)) in shard.hits.iter().zip(normalized).enumerate() {
+            if !shard_seen.insert(hit.doc_id.as_str()) {
+                continue;
+            }
             let contribution = weighted_contribution(weight, normalized_score.max(0.0));
             accumulate_doc(
                 &mut docs,

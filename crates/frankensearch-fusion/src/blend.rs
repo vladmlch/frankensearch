@@ -254,7 +254,7 @@ pub fn blend_two_tier_aligned(
     // fast bounds over all fast scores; quality bounds over the present (`Some`)
     // quality scores — the exact two sets the materialized path normalized over.
     let fast_bounds = NormBounds::from_scores(fast_hits.iter().map(|h| &h.score));
-    let quality_bounds = NormBounds::from_scores(quality_scores.iter().filter_map(Option::as_ref));
+    let quality_bounds = NormBounds::from_scores(quality_scores[..fast_hits.len().min(quality_scores.len())].iter().filter_map(Option::as_ref));
 
     // Quality docs are a subset of fast docs, so the merged set never exceeds
     // `fast_hits.len()` keys (matches the original `max(fast, quality)` cap).
@@ -335,7 +335,7 @@ pub fn blend_two_tier_aligned_unique(
     let alpha = sanitize_blend_factor(blend_factor);
 
     let fast_bounds = NormBounds::from_scores(fast_hits.iter().map(|h| &h.score));
-    let quality_bounds = NormBounds::from_scores(quality_scores.iter().filter_map(Option::as_ref));
+    let quality_bounds = NormBounds::from_scores(quality_scores[..fast_hits.len().min(quality_scores.len())].iter().filter_map(Option::as_ref));
 
     let mut blended = Vec::with_capacity(fast_hits.len());
     for (i, hit) in fast_hits.iter().enumerate() {

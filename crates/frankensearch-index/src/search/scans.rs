@@ -529,6 +529,11 @@ impl VectorIndex {
         // instead of O(W) linear scan per main-index winner. On hash match,
         // falls back to string verification for correctness.
         let wal_hashes: AHashSet<u64> = self.wal_entries.iter().map(|e| e.doc_id_hash).collect();
+        let mut latest_wal_by_doc: ahash::AHashMap<&str, usize> =
+            ahash::AHashMap::with_capacity(self.wal_entries.len());
+        for (idx, e) in self.wal_entries.iter().enumerate() {
+            latest_wal_by_doc.insert(e.doc_id.as_str(), idx);
+        }
 
         let mut seen: AHashSet<String> = AHashSet::with_capacity(winners.len());
         let mut hits = Vec::with_capacity(winners.len());
@@ -536,7 +541,10 @@ impl VectorIndex {
             if is_wal_index(winner.index) {
                 let wal_idx = from_wal_index(winner.index);
                 let doc_id = &self.wal_entries[wal_idx].doc_id;
-                // Skip WAL-vs-WAL duplicates (keep the first, i.e. highest-scored).
+                // Only emit the latest WAL entry for this doc_id so stale WAL updates never shadow newer ones.
+                if latest_wal_by_doc.get(doc_id.as_str()).copied() != Some(wal_idx) {
+                    continue;
+                }
                 if !seen.insert(doc_id.clone()) {
                     continue;
                 }
