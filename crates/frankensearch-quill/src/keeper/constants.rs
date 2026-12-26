@@ -47,7 +47,32 @@ pub const WRITER_LOCK_RECORD_BYTES: usize = 36;
 ///
 /// The build-time assertion in this module's tests intentionally forces this
 /// value to change when `Cargo.toml` changes.
-pub const CURRENT_ENGINE_VERSION: u32 = pack_engine_version(0, 4, 1);
+pub const CURRENT_ENGINE_VERSION: u32 =
+    (parse_engine_version_component(env!("CARGO_PKG_VERSION_MAJOR"), 255) << 24)
+        | (parse_engine_version_component(env!("CARGO_PKG_VERSION_MINOR"), 255) << 16)
+        | parse_engine_version_component(env!("CARGO_PKG_VERSION_PATCH"), 65_535);
+
+pub(in crate::keeper) const fn parse_engine_version_component(component: &str, maximum: u32) -> u32 {
+    let bytes = component.as_bytes();
+    assert!(!bytes.is_empty(), "empty engine version component");
+    let mut value = 0_u32;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        assert!(
+            byte.is_ascii_digit(),
+            "non-decimal engine version component"
+        );
+        let digit = (byte - b'0') as u32;
+        assert!(
+            value < maximum / 10 || (value == maximum / 10 && digit <= maximum % 10),
+            "engine version component exceeds its durable field"
+        );
+        value = value * 10 + digit;
+        index += 1;
+    }
+    value
+}
 
 pub(in crate::keeper) const MANIFEST_MIN_BYTES: usize = 8 + 4 + 8 + 8 + 8 + 4 + 4 + 4 + 4 + 4;
 /// v2 images carry the additional `last_publish_unix_s` word after `flags`.
@@ -317,4 +342,43 @@ pub const fn unpack_engine_version(version: u32) -> (u8, u8, u16) {
         version.to_be_bytes()[1],
         u16::from_be_bytes([version.to_be_bytes()[2], version.to_be_bytes()[3]]),
     )
+}
+
+#[cfg(test)]
+mod engine_version_tests {
+    use super::*;
+
+    #[test]
+    fn engine_version_components_cover_durable_field_bounds() {
+        for value in [0_u32, 1, 9, 10, 99, 100, 254, 255] {
+            assert_eq!(
+                parse_engine_version_component(&value.to_string(), 255),
+                value
+            );
+        }
+        for value in [0_u32, 255, 256, 65_534, 65_535] {
+            assert_eq!(
+                parse_engine_version_component(&value.to_string(), 65_535),
+                value
+            );
+        }
+        assert_eq!(parse_engine_version_component("0", 0), 0);
+        assert_eq!(
+            (parse_engine_version_component("255", 255) << 24)
+                | (parse_engine_version_component("255", 255) << 16)
+                | parse_engine_version_component("65535", 65_535),
+            u32::MAX
+        );
+    }
+
+    #[test]
+    fn current_engine_version_matches_cargo_pkg_version() {
+        let major: u8 = env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap();
+        let minor: u8 = env!("CARGO_PKG_VERSION_MINOR").parse().unwrap();
+        let patch: u16 = env!("CARGO_PKG_VERSION_PATCH").parse().unwrap();
+        assert_eq!(
+            CURRENT_ENGINE_VERSION,
+            crate::keeper::pack_engine_version(major, minor, patch)
+        );
+    }
 }
