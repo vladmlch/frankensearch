@@ -29,6 +29,36 @@ pub(super) struct QLinear {
     pub(super) packed: bool,
 }
 
+/// Use the index's exact integer SIMD reduction on AVX2 hosts without VNNI.
+/// Activation quantization is the same public frankentorch per-row operation:
+/// its weight and activation helpers use identical max/scale/ties-even rules.
+/// Keep the original dequantization order, including the separate bias add.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::cast_precision_loss)] // Same i32 -> f32 conversion as the incumbent kernel.
+pub(super) fn linear_int8_exact_dots(x: &[f32], m: usize, q: &QLinear) -> Vec<f32> {
+    use rayon::prelude::*;
+
+    let (activations, scales) = quantize_per_output_channel_i8(x, m, q.in_);
+    let mut output = vec![0.0; m * q.out];
+    output
+        .par_chunks_mut(q.out)
+        .zip(activations.par_chunks(q.in_))
+        .zip(scales.par_iter())
+        .for_each(|((output_row, activation_row), &activation_scale)| {
+            for ((value, weights), (&weight_scale, &bias)) in output_row
+                .iter_mut()
+                .zip(q.w_i8.chunks_exact(q.in_))
+                .zip(q.w_scales.iter().zip(q.bias.iter()))
+            {
+                let sum = frankensearch_index::simd::dot_i8_i8(weights, activation_row);
+                let mut dequantized = sum as f32 * activation_scale * weight_scale;
+                dequantized += bias;
+                *value = dequantized;
+            }
+        });
+    output
+}
+
 /// Precision is selected at load time and belongs to the embedding producer's
 /// identity. Reranking and the original native embedder keep their int8 path.
 #[derive(Debug, Clone, Copy)]
@@ -103,6 +133,18 @@ impl LinearWeights {
             Self::Int8(q) => {
                 if m.checked_mul(q.in_) != Some(x.len()) {
                     return Err(rerank_err("linear.int8", "input dimensions disagree"));
+                }
+                #[cfg(target_arch = "x86_64")]
+                if !q.packed
+                    // Even all -128 products fit i32 below this bound. The
+                    // registered BERT linears use widths 384 and 1536.
+                    && q.in_ <= 131_071
+                    && std::is_x86_feature_detected!("avx2")
+                    && !(std::is_x86_feature_detected!("avx512vnni")
+                        && std::is_x86_feature_detected!("avx512bw")
+                        && std::is_x86_feature_detected!("avx512f"))
+                {
+                    return Ok(linear_int8_exact_dots(x, m, q));
                 }
                 Ok(if q.packed {
                     ft_api::linear_int8_dynamic_prepacked_f32(
