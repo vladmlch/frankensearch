@@ -1,11 +1,11 @@
+use std::fs;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::io::Read;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::time::UNIX_EPOCH;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
 use frankensearch_core::SearchError;
 use frankensearch_core::generation::{
     ArtifactGenerationIdentityV1, EmbeddingIdentityBundleV1, QuantizationFormat,
@@ -20,10 +20,10 @@ use crate::{
 };
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use super::super::io::{acquire_wal_writer_lock, encode_vector, write_wal_header};
+use super::super::io::encode_vector;
+use super::super::io::{acquire_wal_writer_lock, write_wal_header};
 use super::super::*;
 use super::{identity_binding_v2, refresh_identity_header_crc};
-#[cfg(any(target_os = "linux", target_os = "android"))]
 use super::{make_entry, temp_wal_path};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -50,7 +50,6 @@ fn encoded_test_batch(entries: &[WalEntry], quantization: Quantization) -> Vec<u
     batch
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
 fn directory_entry_names(path: &Path) -> Vec<std::ffi::OsString> {
     let mut names: Vec<_> = fs::read_dir(path)
         .expect("read private WAL fixture directory")
@@ -799,7 +798,7 @@ fn a_torn_wal_header_is_quarantined_instead_of_bricking_every_read() {
         "the side-effect-free reader must not touch the sidecar"
     );
 
-    let recovered = read_wal_recovering_torn_header(&path, dimension, quantization)
+    let recovered = read_index_wal(&path, dimension, quantization, 0, true)
         .expect("a torn header must not brick a write-capable open");
     assert!(
         recovered.0.is_empty(),
@@ -842,4 +841,232 @@ fn a_torn_wal_header_is_quarantined_instead_of_bricking_every_read() {
         std::fs::remove_file(stale).ok();
     }
     std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn writer_preserves_an_intact_wal_for_a_different_vector_layout() {
+    for (dimension, quantization) in [(8, Quantization::F16), (4, Quantization::F32)] {
+        let directory = tempfile::tempdir().unwrap();
+        let main = directory.path().join("index.fsvi");
+        crate::VectorIndex::create(&main, "test", 4)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let path = wal_path_for(&main);
+        append_wal_batch(
+            &path,
+            &[make_entry("retained-row", 1.0, dimension)],
+            dimension,
+            quantization,
+            0,
+            false,
+        )
+        .unwrap();
+        let before = fs::read(&path).unwrap();
+        let names = directory_entry_names(directory.path());
+        for result in [
+            crate::VectorIndex::open_read_only(&main),
+            crate::VectorIndex::open_writer(&main),
+        ] {
+            assert!(matches!(result, Err(SearchError::IndexCorrupted { .. })));
+        }
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let (entries, _, _) = read_wal(&path, dimension, quantization).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].doc_id.as_str(), "retained-row");
+        assert_eq!(directory_entry_names(directory.path()), names);
+    }
+}
+
+#[test]
+fn legacy_writer_preserves_recognizable_v2_wal_headers() {
+    let header = identity_binding_v2(4, QuantizationFormat::F16).encode_header();
+    for bytes in [&header[..], &header[..6]] {
+        let directory = tempfile::tempdir().unwrap();
+        let main = directory.path().join("legacy.fsvi");
+        crate::VectorIndex::create(&main, "test", 4)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let path = wal_path_for(&main);
+        fs::write(&path, bytes).unwrap();
+        let names = directory_entry_names(directory.path());
+        assert!(matches!(
+            crate::VectorIndex::open_writer(&main),
+            Err(SearchError::IndexCorrupted { .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(directory_entry_names(directory.path()), names);
+    }
+}
+
+#[test]
+fn selected_wal_layout_and_generation_require_an_intact_matching_header() {
+    let path = temp_wal_path("selected-wal-header");
+    let (main_gen, active_gen) = (7, 8);
+    for generation in [0, active_gen, 19] {
+        let mut header = Vec::new();
+        write_wal_header(&mut header, 2, Quantization::F16, generation).unwrap();
+        fs::write(&path, &header).unwrap();
+        for recover in [false, true] {
+            assert!(matches!(
+                read_index_wal(&path, 4, Quantization::F32, main_gen, recover),
+                Err(SearchError::IndexCorrupted { .. })
+            ));
+        }
+        assert_eq!(fs::read(&path).unwrap(), header);
+    }
+    let mut header = Vec::new();
+    write_wal_header(&mut header, 2, Quantization::F16, active_gen).unwrap();
+    header[11] = main_gen;
+    fs::write(&path, &header).unwrap();
+    assert!(matches!(
+        read_index_wal(&path, 4, Quantization::F32, main_gen, false),
+        Err(SearchError::IndexCorrupted { .. })
+    ));
+    assert_eq!(fs::read(&path).unwrap(), header);
+}
+
+#[test]
+fn installation_preserves_wals_that_the_successor_cannot_retire() {
+    for wal_generation in [0, 3] {
+        let directory = tempfile::tempdir().unwrap();
+        let main = directory.path().join("index.fsvi");
+        let staged = directory.path().join("new.fsvi");
+        crate::VectorIndex::create(&main, "old", 2)
+            .unwrap()
+            .with_generation(1)
+            .finish()
+            .unwrap();
+        crate::VectorIndex::create(&staged, "new", 3)
+            .unwrap()
+            .with_generation(2)
+            .finish()
+            .unwrap();
+        let wal = wal_path_for(&main);
+        append_wal_batch(
+            &wal,
+            &[make_entry("preserve", 1.0, 2)],
+            2,
+            Quantization::F16,
+            wal_generation,
+            false,
+        )
+        .unwrap();
+        let before = [
+            fs::read(&main).unwrap(),
+            fs::read(&staged).unwrap(),
+            fs::read(&wal).unwrap(),
+        ];
+        assert!(crate::VectorIndex::install_replacement(&main, &staged).is_err());
+        assert_eq!(
+            before,
+            [
+                fs::read(&main).unwrap(),
+                fs::read(&staged).unwrap(),
+                fs::read(&wal).unwrap(),
+            ]
+        );
+    }
+}
+
+#[test]
+fn standalone_installation_cannot_claim_tier_bootstrap_by_stamping_a_nonce() {
+    let directory = tempfile::tempdir().unwrap();
+    let main = directory.path().join("index.fsvi");
+    let staged = directory.path().join("new.fsvi");
+    crate::VectorIndex::create(&main, "model", 2)
+        .unwrap()
+        .with_generation(1)
+        .finish()
+        .unwrap();
+    let mut candidate = crate::VectorIndex::create(&staged, "model", 2)
+        .unwrap()
+        .with_generation(2)
+        .with_publication_nonce(1);
+    candidate.write_record("new", &[1.0, 0.0]).unwrap();
+    candidate.finish().unwrap();
+    let wal = wal_path_for(&main);
+    append_wal_batch(
+        &wal,
+        &[make_entry("preserve", 1.0, 2)],
+        2,
+        Quantization::F16,
+        3,
+        false,
+    )
+    .unwrap();
+    let snapshot = || [&main, &staged, &wal].map(|path| fs::read(path).unwrap());
+    let before = snapshot();
+    let error = crate::VectorIndex::install_replacement(&main, &staged).unwrap_err();
+    assert!(error.to_string().contains("would become active"));
+    assert_eq!(snapshot(), before);
+}
+
+#[test]
+fn tier_bootstrap_preserves_a_busy_seed_log_until_the_writer_releases_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join(crate::VECTOR_INDEX_FAST_FILENAME);
+    let wal = wal_path_for(&main);
+    write_colliding_seed(&main, &wal);
+    let before = [fs::read(&main).unwrap(), fs::read(&wal).unwrap()];
+    let writer = acquire_wal_writer_lock(&wal, fs::File::open(&wal).unwrap()).unwrap();
+    assert!(publish_seed_replacement(dir.path()).is_err());
+    assert_eq!([fs::read(&main).unwrap(), fs::read(&wal).unwrap()], before);
+    let quarantine = wal.with_extension("wal.stale.0");
+    assert!(!quarantine.exists());
+    drop(writer);
+    publish_seed_replacement(dir.path()).unwrap();
+    assert_eq!(fs::read(&quarantine).unwrap(), before[1]);
+    let reopened = crate::VectorIndex::open_read_only(&main).unwrap();
+    assert_eq!(reopened.record_count(), 1);
+    assert_eq!(reopened.wal_record_count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn tier_bootstrap_refuses_aliases_instead_of_quarantining_a_link() {
+    for symlink in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join(crate::VECTOR_INDEX_FAST_FILENAME);
+        let wal = wal_path_for(&main);
+        let donor = dir.path().join("donor");
+        write_colliding_seed(&main, &donor);
+        if symlink {
+            std::os::unix::fs::symlink(&donor, &wal).unwrap();
+        } else {
+            fs::hard_link(&donor, &wal).unwrap();
+        }
+        let before = [fs::read(&main).unwrap(), fs::read(&donor).unwrap()];
+        let error = publish_seed_replacement(dir.path()).unwrap_err();
+        assert!(error.to_string().contains("aliased"), "{error}");
+        assert_eq!([fs::read(&main).unwrap(), fs::read(&wal).unwrap()], before);
+        assert_eq!(fs::read(&donor).unwrap(), before[1]);
+        assert_eq!(wal.is_symlink(), symlink);
+        assert!(!wal.with_extension("wal.stale.0").exists());
+    }
+}
+
+fn write_colliding_seed(main: &Path, wal: &Path) {
+    crate::VectorIndex::create(main, "fast-tier", 2)
+        .unwrap()
+        .with_generation(1)
+        .finish()
+        .unwrap();
+    append_wal_batch(
+        wal,
+        &[make_entry("foreign", 1.0, 2)],
+        2,
+        Quantization::F16,
+        3,
+        false,
+    )
+    .unwrap();
+}
+
+fn publish_seed_replacement(dir: &Path) -> SearchResult<()> {
+    let mut builder =
+        crate::TwoTierIndex::create(dir, frankensearch_core::TwoTierConfig::default())?;
+    builder.add_fast_record("new", &[1.0, 0.0])?;
+    builder.finish().map(drop)
 }

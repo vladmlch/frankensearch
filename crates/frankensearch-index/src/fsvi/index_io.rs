@@ -280,15 +280,13 @@ impl VectorIndex {
         let wal_path = wal::wal_path_for(path);
         // Only a write-capable open may quarantine a torn header; a read-only
         // open stays side-effect-free like every other `writer &&` guard here.
-        let (wal_entries_raw, wal_compaction_gen, valid_len) = if writer {
-            wal::read_wal_recovering_torn_header(
-                &wal_path,
-                metadata.dimension,
-                metadata.quantization,
-            )?
-        } else {
-            wal::read_wal(&wal_path, metadata.dimension, metadata.quantization)?
-        };
+        let (wal_entries_raw, wal_compaction_gen, valid_len) = wal::read_index_wal(
+            &wal_path,
+            metadata.dimension,
+            metadata.quantization,
+            metadata.compaction_gen,
+            writer,
+        )?;
 
         let mut deduped_wal = Vec::with_capacity(wal_entries_raw.len());
         let mut seen_ids = std::collections::HashSet::new();
@@ -300,16 +298,8 @@ impl VectorIndex {
         deduped_wal.reverse();
         let mut wal_entries = deduped_wal;
 
-        let is_stale = if valid_len > 0 {
-            if wal_compaction_gen == 0 {
-                metadata.compaction_gen > 0
-            } else {
-                let expected = next_generation(metadata.compaction_gen);
-                wal_compaction_gen != expected
-            }
-        } else {
-            false
-        };
+        let is_stale =
+            valid_len != 0 && wal::generation_is_stale(metadata.compaction_gen, wal_compaction_gen);
 
         if is_stale {
             tracing::warn!(
@@ -462,6 +452,17 @@ impl VectorIndex {
     /// Returns an error when the replacement is invalid, has a live WAL, is
     /// the destination itself, or cannot be atomically installed and synced.
     pub fn install_replacement(path: &Path, replacement_path: &Path) -> SearchResult<Self> {
+        Self::install_staged_main(path, replacement_path, false)
+    }
+
+    // Only the tier builder can recover an empty seed under its publication
+    // flow. A standalone installation must preserve both inputs on a WAL
+    // collision, even if it carries a publication nonce.
+    pub(crate) fn install_staged_main(
+        path: &Path,
+        replacement_path: &Path,
+        tier_publication: bool,
+    ) -> SearchResult<Self> {
         if path == replacement_path {
             return Err(SearchError::InvalidConfig {
                 field: "replacement_path".to_owned(),
@@ -478,7 +479,8 @@ impl VectorIndex {
                 reason: "replacement generation must not have a live WAL".to_owned(),
             });
         }
-        let replacement_gen = replacement.metadata.compaction_gen;
+        let replacement_meta = replacement.metadata.clone();
+        let replacement_gen = replacement_meta.compaction_gen;
         drop(replacement);
 
         // A two-resource commit (main file + WAL sidecar) cannot be made safe
@@ -491,7 +493,8 @@ impl VectorIndex {
         // new data AND invalidates the old sidecar (whose records bind to the
         // superseded generation), letting WAL removal happen safely after.
         if path.exists() {
-            let destination_gen = Self::peek_compaction_gen(path)?;
+            let destination = Self::peek_header_metadata(path)?;
+            let destination_gen = destination.compaction_gen;
             let required = next_generation(destination_gen);
             if replacement_gen != required {
                 return Err(SearchError::InvalidConfig {
@@ -506,6 +509,11 @@ impl VectorIndex {
                     ),
                 });
             }
+            let wal_path = wal::wal_path_for(path);
+            if tier_publication && destination.record_count == 0 {
+                wal::quarantine_seed_collision(&wal_path, &destination, &replacement_meta)?;
+            }
+            wal::check_replacement_wal(&wal_path, &replacement_meta)?;
         }
 
         let temporary = tempfile::TempPath::try_from_path(replacement_path.to_path_buf())?;

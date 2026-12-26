@@ -242,11 +242,17 @@ fn read_observed_wal(
     path: &Path,
     expected_dimension: usize,
     quantization: crate::Quantization,
+    main_generation: u8,
 ) -> SearchResult<(Vec<crate::wal::WalEntry>, u8, u64)> {
-    match crate::wal::read_wal_noatime(path, expected_dimension, quantization) {
+    match crate::wal::read_index_wal_noatime(
+        path,
+        expected_dimension,
+        quantization,
+        main_generation,
+    ) {
         Ok(entries) => Ok(entries),
         Err(error) if noatime_is_unsupported(&error) => {
-            crate::wal::read_wal(path, expected_dimension, quantization)
+            crate::wal::read_index_wal(path, expected_dimension, quantization, main_generation, false)
         }
         Err(error) => Err(admission_error_as_search(
             error,
@@ -262,21 +268,14 @@ fn read_observed_wal(
 fn observe_v1_wal(path: &Path, metadata: &VectorMetadata) -> SearchResult<FsviV1Observation> {
     let wal_path = crate::wal::wal_path_for(path);
     let wal_sidecar_present = wal_path.exists();
-    let (entries, wal_compaction_gen, valid_len) =
-        read_observed_wal(&wal_path, metadata.dimension, metadata.quantization)?;
-    // Staleness predicate mirrored from `VectorIndex::open` (the single
-    // other consumer of `read_wal`'s generation output). A stale sidecar's
-    // entries belong to a dead generation: they are not counted as retained
-    // content, but the FILE is left exactly as found.
-    let is_stale = if valid_len > 0 {
-        if wal_compaction_gen == 0 {
-            metadata.compaction_gen > 0
-        } else {
-            wal_compaction_gen != crate::next_generation(metadata.compaction_gen)
-        }
-    } else {
-        false
-    };
+    let (entries, wal_compaction_gen, valid_len) = read_observed_wal(
+        &wal_path,
+        metadata.dimension,
+        metadata.quantization,
+        metadata.compaction_gen,
+    )?;
+    let is_stale = valid_len != 0
+        && crate::wal::generation_is_stale(metadata.compaction_gen, wal_compaction_gen);
     let active_wal_records = if is_stale { 0 } else { entries.len() };
     Ok(FsviV1Observation {
         record_count: metadata.record_count,

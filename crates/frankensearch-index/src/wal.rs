@@ -58,6 +58,55 @@ pub(crate) fn read_wal_noatime(
     io::read_wal_noatime(path, expected_dimension, quantization)
 }
 
+pub(crate) const fn generation_is_stale(main: u8, wal: u8) -> bool {
+    if wal == 0 {
+        main > 0
+    } else {
+        wal != crate::next_generation(main)
+    }
+}
+
+pub(crate) fn read_index_wal(
+    path: &Path,
+    expected_dimension: usize,
+    quantization: Quantization,
+    main_generation: u8,
+    recover_torn_header: bool,
+) -> SearchResult<(Vec<WalEntry>, u8, u64)> {
+    io::read_index_wal(
+        path,
+        expected_dimension,
+        quantization,
+        main_generation,
+        recover_torn_header,
+    )
+}
+
+pub(crate) fn read_index_wal_noatime(
+    path: &Path,
+    expected_dimension: usize,
+    quantization: Quantization,
+    main_generation: u8,
+) -> Result<(Vec<WalEntry>, u8, u64), crate::FsviAdmissionError> {
+    io::read_index_wal_noatime(path, expected_dimension, quantization, main_generation)
+}
+
+pub(crate) fn check_replacement_wal(
+    path: &Path,
+    successor: &crate::VectorMetadata,
+) -> SearchResult<()> {
+    io::check_replacement_wal(path, successor)
+}
+
+pub(crate) fn quarantine_seed_collision(
+    path: &Path,
+    seed: &crate::VectorMetadata,
+    successor: &crate::VectorMetadata,
+) -> SearchResult<()> {
+    io::quarantine_seed_collision(path, seed, successor)
+}
+
+#[allow(dead_code)]
 pub(crate) fn read_wal_recovering_torn_header(
     path: &Path,
     expected_dimension: usize,

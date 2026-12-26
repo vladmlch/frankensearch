@@ -408,7 +408,7 @@ fn publish_tier(
             writer.write_record(doc_id, embedding)?;
         }
         writer.finish()?;
-        VectorIndex::install_replacement(canonical_path, &staging_path).map(drop)
+        VectorIndex::install_staged_main(canonical_path, &staging_path, true).map(drop)
     })();
     if result.is_err()
         && staging_path.exists()
