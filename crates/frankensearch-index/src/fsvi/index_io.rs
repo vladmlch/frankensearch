@@ -166,21 +166,7 @@ impl VectorIndex {
 
     #[allow(unsafe_code, clippy::too_many_lines)] // memmap constructors require unsafe for memory-mapped I/O.
     pub(crate) fn open_with_lock(path: &Path, writer: bool) -> SearchResult<Self> {
-        if !path.exists() {
-            return Err(SearchError::IndexNotFound {
-                path: path.to_path_buf(),
-            });
-        }
-
-        let file = if writer {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path)
-                .map_err(SearchError::Io)?
-        } else {
-            File::open(path).map_err(SearchError::Io)?
-        };
+        let file = open_fsvi_main_file(path, writer).map_err(|e| fsvi_open_error(path, e))?;
         let opened_main_identity =
             OpenedMainFileIdentity::from_metadata(&file.metadata().map_err(SearchError::Io)?);
         let acquired = Instant::now();
@@ -613,7 +599,7 @@ impl VectorIndex {
             Ok(())
         }
 
-        let mut file = File::open(path).map_err(SearchError::Io)?;
+        let mut file = open_fsvi_main_file(path, false).map_err(|e| fsvi_open_error(path, e))?;
         let identity =
             OpenedMainFileIdentity::from_metadata(&file.metadata().map_err(SearchError::Io)?);
 
@@ -1323,5 +1309,46 @@ impl VectorIndex {
             reason: "this handle is a shared read-only mapping; reopen with VectorIndex::open_writer before mutating a published FSVI"
                 .to_owned(),
         })
+    }
+}
+
+pub(crate) fn open_fsvi_main_file(path: &Path, writable: bool) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.read(true).write(writable);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // A FIFO can block in open itself, before we can check its type.
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "FSVI main file must be a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+pub(crate) fn fsvi_open_error(path: &Path, error: std::io::Error) -> SearchError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        SearchError::IndexNotFound {
+            path: path.to_path_buf(),
+        }
+    } else {
+        SearchError::Io(error)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod special_file_open_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn open_fsvi_main_file_rejects_dev_null_without_blocking() {
+        let err = open_fsvi_main_file(Path::new("/dev/null"), false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

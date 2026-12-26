@@ -983,7 +983,7 @@ pub fn open_readonly_noatime_nofollow(path: &Path) -> Result<File, FsviAdmission
 
     OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOATIME | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOATIME | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)
         .map_err(|error| {
             let raw_error = error.raw_os_error();
