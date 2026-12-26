@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use asupersync::Cx;
 use asupersync::bytes::Buf;
 use asupersync::http::body::{Body, Frame};
-use asupersync::http::h1::{HttpClient, Method};
+use asupersync::http::h1::Method;
 use tracing::{debug, warn};
 
 use frankensearch_core::error::{SearchError, SearchResult};
@@ -113,7 +113,6 @@ impl VerifiedProviderContractV1 {
 /// supplied by the caller does not authenticate the responding service.
 pub struct ApiEmbedder {
     provider: Box<dyn ApiProvider>,
-    client: HttpClient,
     rate_limiter: RateLimiter,
     config: ApiEmbedderConfig,
     identity: EmbeddingIdentityBundleV1,
@@ -175,11 +174,9 @@ impl ApiEmbedder {
         validate_http_config(&config)?;
         let identity = validate_remote_identity(provider.as_ref(), immutable_space_epoch)?;
         let provider_contract = VerifiedProviderContractV1::capture(provider.as_ref())?;
-        let client = build_http_client(&config);
         let rate_limiter = RateLimiter::new(config.requests_per_minute);
         Ok(Self {
             provider,
-            client,
             rate_limiter,
             config,
             identity,
@@ -326,8 +323,8 @@ impl ApiEmbedder {
                 asupersync::time::sleep(cx.now(), wait).await;
             }
 
-            let response = self
-                .client
+            let client = build_http_client(&self.config, &url)?;
+            let response = client
                 .request_streaming(
                     cx,
                     Method::Post,

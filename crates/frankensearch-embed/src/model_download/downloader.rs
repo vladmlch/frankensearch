@@ -1,3 +1,4 @@
+use crate::proxy::proxy_from_environment;
 use std::fs::OpenOptions;
 use std::future::poll_fn;
 use std::io::Write;
@@ -37,23 +38,25 @@ use super::types::{
 /// Downloads model files from `HuggingFace` with verification and progress reporting.
 pub struct ModelDownloader {
     config: DownloadConfig,
-    client: HttpClient,
 }
 
 impl ModelDownloader {
     /// Create a new downloader with the given configuration.
     #[must_use]
-    pub fn new(config: DownloadConfig) -> Self {
+    pub const fn new(config: DownloadConfig) -> Self {
+        Self { config }
+    }
+
+    /// Build a per-request HTTP client resolving proxy policy for `url`.
+    fn http_client_for(&self, url: &str) -> SearchResult<HttpClient> {
         let mut client_config = HttpClientConfig::default();
-        client_config.redirect_policy = RedirectPolicy::Limited(config.max_redirects);
-        client_config.user_agent = Some(config.user_agent.clone());
+        client_config.redirect_policy = RedirectPolicy::Limited(self.config.max_redirects);
+        client_config.user_agent = Some(self.config.user_agent.clone());
         // Lift the codec's 16 MiB default body cap; model artifacts routinely
         // exceed it. Streaming-to-disk keeps memory bounded regardless.
-        client_config.max_body_size = Some(config.max_response_bytes);
-        Self {
-            config,
-            client: HttpClient::with_config(client_config),
-        }
+        client_config.max_body_size = Some(self.config.max_response_bytes);
+        client_config.proxy_url = proxy_from_environment(&self.config.proxy, url)?;
+        Ok(HttpClient::with_config(client_config))
     }
 
     /// Create a downloader with default configuration.
@@ -522,7 +525,12 @@ impl ModelDownloader {
             {
                 Ok(()) => return Ok(()),
                 Err(e) => {
-                    if matches!(e, SearchError::Cancelled { .. }) {
+                    if matches!(&e, SearchError::Cancelled { .. })
+                        || matches!(
+                            &e,
+                            SearchError::InvalidConfig { field, .. } if field.starts_with("proxy.")
+                        )
+                    {
                         return Err(e);
                     }
                     warn!(
@@ -569,8 +577,8 @@ impl ModelDownloader {
         });
 
         // Stream directly into a temp file to keep memory bounded.
-        let mut response = self
-            .client
+        let client = self.http_client_for(url)?;
+        let mut response = client
             .request_streaming(cx, Method::Get, url, Vec::new(), Vec::new())
             .await
             .map_err(|e| client_error_to_search(e, url))?;

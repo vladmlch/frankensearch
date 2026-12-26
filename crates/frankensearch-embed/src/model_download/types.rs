@@ -1,3 +1,4 @@
+use crate::proxy::ProxySetting;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -48,6 +49,8 @@ pub struct DownloadConfig {
     /// verified against the manifest's declared size and SHA-256, so this bound
     /// only guards against an unexpectedly large response.
     pub max_response_bytes: usize,
+    /// Outbound proxy policy (`https_proxy`, `all_proxy`, `no_proxy`, ...).
+    pub proxy: ProxySetting,
 }
 
 impl Default for DownloadConfig {
@@ -58,6 +61,7 @@ impl Default for DownloadConfig {
             user_agent: format!("frankensearch/{}", env!("CARGO_PKG_VERSION")),
             max_redirects: 5,
             max_response_bytes: DEFAULT_MAX_MODEL_ARTIFACT_BYTES,
+            proxy: ProxySetting::FromEnvironment,
         }
     }
 }

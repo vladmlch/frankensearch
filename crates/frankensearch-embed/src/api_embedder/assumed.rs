@@ -5,7 +5,7 @@ use std::pin::Pin;
 use asupersync::Cx;
 use asupersync::bytes::Buf;
 use asupersync::http::body::{Body, Frame};
-use asupersync::http::h1::{HttpClient, Method};
+use asupersync::http::h1::Method;
 use tracing::{debug, warn};
 
 use frankensearch_core::error::{SearchError, SearchResult};
@@ -30,7 +30,6 @@ use super::types::{ApiEmbedderConfig, AssumedRemoteEmbeddingBatchV1, RemoteApiTr
 /// [`ApiEmbedder`](super::ApiEmbedder).
 pub struct AssumedRemoteApi {
     provider: Box<dyn ApiProvider>,
-    client: HttpClient,
     rate_limiter: RateLimiter,
     config: ApiEmbedderConfig,
     pub(super) identity: EmbeddingIdentityBundleV1,
@@ -63,11 +62,9 @@ impl AssumedRemoteApi {
     ) -> SearchResult<Self> {
         validate_http_config(&config)?;
         let identity = validate_remote_identity(provider.as_ref(), assumed_space_epoch)?;
-        let client = build_http_client(&config);
         let rate_limiter = RateLimiter::new(config.requests_per_minute);
         Ok(Self {
             provider,
-            client,
             rate_limiter,
             config,
             identity,
@@ -171,8 +168,8 @@ impl AssumedRemoteApi {
                 asupersync::time::sleep(cx.now(), wait).await;
             }
 
-            let response = self
-                .client
+            let client = build_http_client(&self.config, &url)?;
+            let response = client
                 .request_streaming(
                     cx,
                     Method::Post,

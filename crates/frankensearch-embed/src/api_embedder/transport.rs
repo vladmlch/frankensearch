@@ -1,3 +1,4 @@
+use crate::proxy::proxy_from_environment;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -191,16 +192,20 @@ pub(super) fn verify_response_vectors(
     Ok(())
 }
 
-pub(super) fn build_http_client(config: &ApiEmbedderConfig) -> HttpClient {
+pub(super) fn build_http_client(
+    config: &ApiEmbedderConfig,
+    url: &str,
+) -> SearchResult<HttpClient> {
     let mut client_config = HttpClientConfig::default();
-    client_config.redirect_policy = RedirectPolicy::Limited(5);
+    client_config.redirect_policy = RedirectPolicy::None;
     client_config.user_agent = Some(format!(
         "frankensearch/{} (api-embedder)",
         env!("CARGO_PKG_VERSION")
     ));
     client_config.max_body_size = Some(config.max_response_bytes);
     client_config.request_timeout = Some(config.request_timeout);
-    HttpClient::with_config(client_config)
+    client_config.proxy_url = proxy_from_environment(&config.proxy, url)?;
+    Ok(HttpClient::with_config(client_config))
 }
 
 pub(super) fn bounded_embedding_failure(provider: &dyn ApiProvider, reason: &str) -> SearchError {

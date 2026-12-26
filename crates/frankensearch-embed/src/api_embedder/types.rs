@@ -1,3 +1,4 @@
+use crate::proxy::ProxySetting;
 use std::fmt;
 use std::time::Duration;
 
@@ -27,6 +28,8 @@ pub struct ApiEmbedderConfig {
     pub request_timeout: Duration,
     /// Maximum response bytes admitted before parsing.
     pub max_response_bytes: usize,
+    /// Outbound proxy policy shared with model downloads.
+    pub proxy: ProxySetting,
 }
 
 impl Default for ApiEmbedderConfig {
@@ -37,6 +40,7 @@ impl Default for ApiEmbedderConfig {
             requests_per_minute: 0,
             request_timeout: DEFAULT_API_REQUEST_TIMEOUT,
             max_response_bytes: DEFAULT_MAX_API_RESPONSE_BYTES,
+            proxy: ProxySetting::FromEnvironment,
         }
     }
 }
