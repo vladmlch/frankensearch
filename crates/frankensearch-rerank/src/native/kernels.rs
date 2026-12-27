@@ -191,32 +191,68 @@ fn softmax_row_fused(row: &mut [f32], scale: f32) {
         return;
     }
     let mut max_raw = f32::NEG_INFINITY;
+    let mut min_raw = f32::INFINITY;
     let mut has_nan = false;
     let mut pos_inf_count = 0usize;
+    let mut neg_inf_count = 0usize;
     for &x in row.iter() {
         if x.is_nan() {
             has_nan = true;
         } else if x == f32::INFINITY {
             pos_inf_count += 1;
             max_raw = f32::INFINITY;
-        } else if x > max_raw {
-            max_raw = x;
+        } else if x == f32::NEG_INFINITY {
+            neg_inf_count += 1;
+            min_raw = f32::NEG_INFINITY;
+        } else {
+            if x > max_raw {
+                max_raw = x;
+            }
+            if x < min_raw {
+                min_raw = x;
+            }
         }
     }
-    if has_nan || max_raw == f32::NEG_INFINITY || !scale.is_finite() || scale == 0.0 {
+    if has_nan || !scale.is_finite() || scale == 0.0 {
         #[allow(clippy::cast_precision_loss)]
         let uniform = 1.0 / (n as f32);
         row.fill(uniform);
         return;
     }
-    if pos_inf_count > 0 && scale > 0.0 {
-        #[allow(clippy::cast_precision_loss)]
-        let weight = 1.0 / (pos_inf_count as f32);
-        for x in row.iter_mut() {
-            *x = if *x == f32::INFINITY { weight } else { 0.0 };
+    let pivot = if scale > 0.0 {
+        if max_raw == f32::NEG_INFINITY {
+            #[allow(clippy::cast_precision_loss)]
+            let uniform = 1.0 / (n as f32);
+            row.fill(uniform);
+            return;
         }
-        return;
-    }
+        if pos_inf_count > 0 {
+            #[allow(clippy::cast_precision_loss)]
+            let weight = 1.0 / (pos_inf_count as f32);
+            for x in row.iter_mut() {
+                *x = if *x == f32::INFINITY { weight } else { 0.0 };
+            }
+            return;
+        }
+        max_raw
+    } else {
+        if min_raw == f32::INFINITY {
+            #[allow(clippy::cast_precision_loss)]
+            let uniform = 1.0 / (n as f32);
+            row.fill(uniform);
+            return;
+        }
+        if neg_inf_count > 0 {
+            #[allow(clippy::cast_precision_loss)]
+            let weight = 1.0 / (neg_inf_count as f32);
+            for x in row.iter_mut() {
+                *x = if *x == f32::NEG_INFINITY { weight } else { 0.0 };
+            }
+            return;
+        }
+        min_raw
+    };
+    let max_raw = pivot;
     let max_v = f32x8::splat(max_raw);
     let scale_v = f32x8::splat(scale);
     let mut sum_v = f32x8::splat(0.0);
@@ -257,6 +293,12 @@ fn softmax_row_fused(row: &mut [f32], scale: f32) {
         row[i] = e;
         sum += e;
         i += 1;
+    }
+    if !sum.is_finite() || sum <= 0.0 {
+        #[allow(clippy::cast_precision_loss)]
+        let uniform = 1.0 / (n as f32);
+        row.fill(uniform);
+        return;
     }
     let inv = 1.0 / sum;
     for x in row.iter_mut() {
@@ -617,5 +659,120 @@ pub(super) fn fused_attention_cls(
     for h in 0..NH {
         let row = &scores[h * s_len..(h + 1) * s_len];
         weighted_value_sum_hd(qkv, row, s_len, h, &mut out[h * HD..h * HD + HD]);
+    }
+}
+
+
+#[cfg(test)]
+mod wave_n7_softmax_adversarial_tests {
+    use super::softmax_row_fused;
+
+    fn reference_softmax_f64(row: &[f32], scale: f32) -> Vec<f64> {
+        let n = row.len();
+        if n == 0 {
+            return vec![];
+        }
+        if row.iter().any(|x| x.is_nan()) || !scale.is_finite() || scale == 0.0 {
+            return vec![1.0 / (n as f64); n];
+        }
+        let s = f64::from(scale);
+        let scaled: Vec<f64> = row.iter().map(|&x| f64::from(x) * s).collect();
+        let pos_inf = scaled.iter().filter(|&&v| v == f64::INFINITY).count();
+        if pos_inf > 0 {
+            let w = 1.0 / (pos_inf as f64);
+            return scaled.iter().map(|&v| if v == f64::INFINITY { w } else { 0.0 }).collect();
+        }
+        let max_v = scaled.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if max_v == f64::NEG_INFINITY {
+            return vec![1.0 / (n as f64); n];
+        }
+        let exps: Vec<f64> = scaled.iter().map(|&v| (v - max_v).exp()).collect();
+        let sum: f64 = exps.iter().sum();
+        if !sum.is_finite() || sum <= 0.0 {
+            return vec![1.0 / (n as f64); n];
+        }
+        exps.into_iter().map(|e| e / sum).collect()
+    }
+
+    #[test]
+    fn def_n7_fs_01_softmax_pos_inf_negative_scale_no_nan() {
+        let mut row = vec![f32::INFINITY, 1.0, 2.0, -3.0];
+        let orig = row.clone();
+        softmax_row_fused(&mut row, -0.5);
+        assert!(row.iter().all(|x| x.is_finite() && *x >= 0.0), "got non-finite/neg: {row:?}");
+        let sum: f32 = row.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-4, "sum={sum}, row={row:?}");
+        assert_eq!(row[0], 0.0, "+inf under negative scale must have 0 probability: {row:?}");
+        let ref_out = reference_softmax_f64(&orig, -0.5);
+        for (a, b) in row.iter().zip(ref_out.iter()) {
+            assert!((f64::from(*a) - *b).abs() < 1e-4, "a={a} b={b}");
+        }
+
+        // All +inf with negative scale -> uniform
+        let mut all_inf = vec![f32::INFINITY; 8];
+        softmax_row_fused(&mut all_inf, -1.0);
+        assert!(all_inf.iter().all(|&x| (x - 0.125).abs() < 1e-5), "{all_inf:?}");
+
+        // Neg inf with negative scale -> mass concentrated on -inf entries
+        let mut neg_inf = vec![f32::NEG_INFINITY, 1.0, f32::NEG_INFINITY, 5.0];
+        softmax_row_fused(&mut neg_inf, -0.25);
+        assert!((neg_inf[0] - 0.5).abs() < 1e-5 && (neg_inf[2] - 0.5).abs() < 1e-5 && neg_inf[1] == 0.0 && neg_inf[3] == 0.0, "{neg_inf:?}");
+
+        // Large negative values with negative scale must not overflow exp
+        let mut big_neg = vec![-1000.0_f32, -999.0, -500.0, 0.0];
+        softmax_row_fused(&mut big_neg, -1.0);
+        assert!(big_neg.iter().all(|x| x.is_finite() && *x >= 0.0), "{big_neg:?}");
+        assert!((big_neg.iter().sum::<f32>() - 1.0).abs() < 1e-4, "{big_neg:?}");
+    }
+
+    #[test]
+    fn wave_n7_a6_softmax_100k_adversarial_oracle() {
+        // 100,000 adversarial rows across lengths 1..=65, positive & negative scales,
+        // infinities, NaNs, subnormals, extreme magnitudes, and ties.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let special = [
+            0.0_f32, -0.0, 1.0, -1.0, 1e-38, -1e-38, 1e-20, 88.0, -88.0, 500.0, -500.0,
+            f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::MIN_POSITIVE,
+        ];
+        let scales = [
+            1.0_f32, 0.125, -0.125, -1.0, 10.0, -10.0, 0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+        ];
+        let mut max_abs_err = 0.0_f64;
+        for case_idx in 0..100_000usize {
+            let len = (next_u64() as usize % 40) + 1;
+            let scale = scales[case_idx % scales.len()];
+            let mut row = Vec::with_capacity(len);
+            for _ in 0..len {
+                let r = next_u64();
+                let v = if (r & 0x3F) == 0 {
+                    special[(r >> 6) as usize % special.len()]
+                } else {
+                    let frac = ((r as f64) / (u64::MAX as f64)) * 40.0 - 20.0;
+                    frac as f32
+                };
+                row.push(v);
+            }
+            let orig = row.clone();
+            softmax_row_fused(&mut row, scale);
+            let ref_out = reference_softmax_f64(&orig, scale);
+            let mut sum = 0.0_f64;
+            for (a, b) in row.iter().zip(ref_out.iter()) {
+                assert!(a.is_finite() && *a >= 0.0, "case={case_idx} scale={scale} orig={orig:?} got={row:?}");
+                sum += f64::from(*a);
+                let err = (f64::from(*a) - *b).abs();
+                if err > max_abs_err {
+                    max_abs_err = err;
+                }
+                assert!(err < 1e-3, "case={case_idx} scale={scale} err={err} a={a} b={b}");
+            }
+            assert!((sum - 1.0).abs() < 1e-3, "case={case_idx} sum={sum}");
+        }
+        eprintln!("WAVE_N7_A6_SOFTMAX_100K_PASS max_abs_err={max_abs_err:.3e}");
     }
 }
