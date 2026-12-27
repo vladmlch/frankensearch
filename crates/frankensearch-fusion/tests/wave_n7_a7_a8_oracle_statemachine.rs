@@ -127,6 +127,23 @@ fn wave_n7_a24_weighted_blend_oracle_30k() {
             prev = h.score;
         }
     }
+        // Exact blend-factor dominance & weight calibration oracle (kills NC-04 clamp(0.0, 0.5) defect)
+    let f_dom = vec![
+        VectorHit { index: 0, score: 1.0, doc_id: "fast_win".into() },
+        VectorHit { index: 1, score: 0.0, doc_id: "qual_win".into() },
+    ];
+    let q_dom = vec![
+        VectorHit { index: 0, score: 0.0, doc_id: "fast_win".into() },
+        VectorHit { index: 1, score: 1.0, doc_id: "qual_win".into() },
+    ];
+    let b1 = blend_two_tier(&f_dom, &q_dom, 1.0);
+    assert_eq!(b1[0].doc_id.as_str(), "qual_win", "alpha=1.0 must follow quality");
+    assert!((b1[0].score - 1.0).abs() < 1e-5, "alpha=1.0 top score must be 1.0, got {}", b1[0].score);
+    let b0 = blend_two_tier(&f_dom, &q_dom, 0.0);
+    assert_eq!(b0[0].doc_id.as_str(), "fast_win", "alpha=0.0 must follow fast");
+    let b8 = blend_two_tier(&f_dom, &q_dom, 0.8);
+    assert_eq!(b8[0].doc_id.as_str(), "qual_win", "alpha=0.8 must rank quality-dominant doc first");
+    assert!((b8[0].score - 0.8).abs() < 1e-4, "alpha=0.8 expected ~0.8, got {}", b8[0].score);
     eprintln!("WAVE_N7_A24_BLEND_ORACLE_PASS cases=30000");
 }
 
