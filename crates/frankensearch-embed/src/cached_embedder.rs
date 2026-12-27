@@ -365,6 +365,12 @@ impl Embedder for CachedEmbedder {
                 });
             }
             if let Some(first) = responses.first() {
+                let expected_identity = self.capture_bound_identity()?;
+                cache_checkpoint(cx)?;
+                self.validate_bound_producer(&expected_identity)?;
+                if first.identity != expected_identity {
+                    return Err(Self::bound_identity_error());
+                }
                 for response in &responses {
                     cache_checkpoint(cx)?;
                     Self::validate_bound_response(response)?;

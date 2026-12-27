@@ -542,13 +542,8 @@ impl RefreshWorker {
             }
         );
         if fast_v1_retains || quality_v1_retains {
-            // Name the fast tier whenever it is identityless, else quality —
-            // the same attribution the landed containment refusal used.
-            let tier = if matches!(fast_state, TierState::LegacyV1 { .. }) {
-                "fast"
-            } else {
-                "quality"
-            };
+            // Name the fast tier whenever it retains legacy v1 content, else quality.
+            let tier = if fast_v1_retains { "fast" } else { "quality" };
             return Err(identityless_refusal(tier));
         }
 

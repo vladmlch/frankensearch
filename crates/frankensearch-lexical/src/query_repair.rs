@@ -75,6 +75,10 @@ pub fn repair_and_not(query: &str) -> Cow<'_, str> {
 
     while index < bytes.len() {
         let byte = bytes[index];
+        if in_quotes && byte == b'\\' && index + 1 < bytes.len() {
+            index += 2;
+            continue;
+        }
         if byte == b'"' {
             in_quotes = !in_quotes;
             index += 1;
@@ -141,6 +145,10 @@ pub fn repair_boosted_group_negation(query: &str) -> Cow<'_, str> {
 
     while index < bytes.len() {
         let byte = bytes[index];
+        if in_quotes && byte == b'\\' && index + 1 < bytes.len() {
+            index += 2;
+            continue;
+        }
         if byte == b'"' {
             in_quotes = !in_quotes;
             index += 1;
@@ -406,14 +414,23 @@ fn rewrite_conjunction_level(level: &str) -> Option<String> {
                     return None;
                 }
                 if byte == b'-' {
+                    if required {
+                        return None;
+                    }
                     negated = true;
                 } else {
+                    if negated {
+                        return None;
+                    }
                     required = true;
                 }
                 index += 1;
                 continue;
             }
             if is_level_token(level, index, "NOT") {
+                if required {
+                    return None;
+                }
                 negated = true;
                 index += 3;
                 while index < bytes.len() && bytes[index].is_ascii_whitespace() {

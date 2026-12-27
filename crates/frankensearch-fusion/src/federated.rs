@@ -677,13 +677,17 @@ fn fuse_weighted(
         let weight = shard.weight;
         let shard_id = name_to_id[shard.name.as_str()];
 
-        let raw_scores: Vec<f32> = shard.hits.iter().map(|hit| hit.score).collect();
-        let normalized = normalize_scores_with_method(&raw_scores, normalization);
         let mut shard_seen: ahash::AHashSet<&str> = ahash::AHashSet::with_capacity(shard.hits.len());
-        for (rank, (hit, normalized_score)) in shard.hits.iter().zip(normalized).enumerate() {
+        let mut unique_hits: Vec<(usize, &ScoredResult)> = Vec::with_capacity(shard.hits.len());
+        for (rank, hit) in shard.hits.iter().enumerate() {
             if !shard_seen.insert(hit.doc_id.as_str()) {
                 continue;
             }
+            unique_hits.push((rank, hit));
+        }
+        let raw_scores: Vec<f32> = unique_hits.iter().map(|(_, hit)| hit.score).collect();
+        let normalized = normalize_scores_with_method(&raw_scores, normalization);
+        for ((rank, hit), normalized_score) in unique_hits.into_iter().zip(normalized) {
             let contribution = weighted_contribution(weight, normalized_score.max(0.0));
             accumulate_doc(
                 &mut docs,

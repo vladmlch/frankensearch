@@ -173,7 +173,10 @@ fn recover_interrupted_corrupt_retirement(
         if entry
             .file_name()
             .to_str()
-            .is_some_and(|name| name.starts_with(".tmp-corrupt-manifest-"))
+            .is_some_and(|name| {
+                name.starts_with(".tmp-corrupt-manifest-")
+                    && !name.starts_with(".tmp-corrupt-manifest-fec-")
+            })
         {
             retirement_evidence = true;
             break;

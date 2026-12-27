@@ -556,8 +556,14 @@ fn check_activation_invariants(m: &GenerationManifest, f: &mut Vec<ValidationFin
 }
 
 fn check_document_count_consistency(m: &GenerationManifest, f: &mut Vec<ValidationFinding>) {
-    let vector_total: u64 = m.vector_artifacts.iter().map(|a| a.vector_count).sum();
-    let lexical_total: u64 = m.lexical_artifacts.iter().map(|a| a.document_count).sum();
+    let vector_total: u64 = m
+        .vector_artifacts
+        .iter()
+        .fold(0u64, |acc, a| acc.saturating_add(a.vector_count));
+    let lexical_total: u64 = m
+        .lexical_artifacts
+        .iter()
+        .fold(0u64, |acc, a| acc.saturating_add(a.document_count));
 
     // Vector count should match declared total (per tier, so may be 2x for two-tier).
     // We only warn if there's a gross mismatch.
@@ -585,7 +591,7 @@ fn check_document_count_consistency(m: &GenerationManifest, f: &mut Vec<Validati
     // Flag only if it doesn't match any reasonable multiple.
     if !m.vector_artifacts.is_empty()
         && vector_total != m.total_documents
-        && vector_total != m.total_documents * 2
+        && Some(vector_total) != m.total_documents.checked_mul(2)
     {
         f.push(ValidationFinding {
             check: "vector_count_consistency",

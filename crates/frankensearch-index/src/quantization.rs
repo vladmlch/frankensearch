@@ -91,12 +91,16 @@ impl ScalarQuantizer {
         }
 
         let scales: Vec<f32> = mins
-            .iter()
+            .iter_mut()
             .zip(maxs.iter())
-            .map(|(&mn, &mx)| {
-                let range = mx - mn;
-                if range < f32::EPSILON {
-                    0.0 // constant dimension
+            .map(|(mn, &mx)| {
+                if !mn.is_finite() || !mx.is_finite() {
+                    *mn = 0.0;
+                    return 0.0;
+                }
+                let range = mx - *mn;
+                if !range.is_finite() || (range / 255.0) < f32::EPSILON {
+                    0.0 // constant or degenerate dimension
                 } else {
                     range / 255.0
                 }

@@ -230,7 +230,19 @@ pub(super) fn capture_file_verification_state(path: &Path) -> Option<FileVerific
 
 pub(super) fn resolve_model_file_path(model_dir: &Path, file_name: &str) -> SearchResult<PathBuf> {
     validate_model_file_name(file_name)?;
-    Ok(model_dir.join(file_name))
+    let mut current = model_dir.to_path_buf();
+    for component in Path::new(file_name).components() {
+        current.push(component);
+        if let Ok(meta) = fs::symlink_metadata(&current)
+            && meta.file_type().is_symlink()
+        {
+            return Err(SearchError::ModelLoadFailed {
+                path: current,
+                source: "expected non-symlink path component under model directory".into(),
+            });
+        }
+    }
+    Ok(current)
 }
 
 pub(super) fn validate_model_file_name(file_name: &str) -> SearchResult<()> {

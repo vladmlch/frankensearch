@@ -393,7 +393,10 @@ impl NativeHnsw {
             let mut improved = false;
             for &neighbour in self.neighbours_at(current, layer) {
                 let distance = store.distance_between(neighbour, target)?;
-                if distance < current_distance {
+                if distance.is_finite()
+                    && (!current_distance.is_finite()
+                        || distance.total_cmp(&current_distance).is_lt())
+                {
                     current_distance = distance;
                     current = neighbour;
                     improved = true;
@@ -478,7 +481,7 @@ impl NativeHnsw {
             // result and the result set is already full.
             if let Some(worst) = results.peek()
                 && results.len() >= ef
-                && current.distance > worst.distance
+                && current.distance.total_cmp(&worst.distance).is_gt()
             {
                 break;
             }
@@ -493,7 +496,7 @@ impl NativeHnsw {
                 let keep = results.len() < ef
                     || results
                         .peek()
-                        .is_some_and(|worst| candidate.distance < worst.distance);
+                        .is_some_and(|worst| candidate.distance.total_cmp(&worst.distance).is_lt());
                 if keep {
                     frontier.push(Nearest(candidate));
                     results.push(candidate);

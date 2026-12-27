@@ -925,7 +925,7 @@ impl SyncTwoTierSearcher {
                 if hash_control {
                     ScoreSource::HashControl
                 } else {
-                    ScoreSource::SemanticQuality
+                    ScoreSource::SemanticFast
                 },
             )
         };
@@ -941,6 +941,14 @@ impl SyncTwoTierSearcher {
         for result in &mut refined_results {
             result.fast_score = fast_scores_by_doc.get(result.doc_id.as_str()).copied();
             result.quality_score = quality_scores_by_doc.get(result.doc_id.as_str()).copied();
+            if result.quality_score.is_some()
+                && !matches!(
+                    result.source,
+                    ScoreSource::Lexical | ScoreSource::Hybrid | ScoreSource::HashControl
+                )
+            {
+                result.source = ScoreSource::SemanticQuality;
+            }
         }
 
         if self.config.explain {
@@ -1306,7 +1314,7 @@ fn fused_hits_to_scored_results(
                 doc_id: hit.doc_id,
                 score,
                 source,
-                index: hit.semantic_index,
+                index: hit.semantic_index.filter(|&index| index != u32::MAX),
                 fast_score: hit.hash_score.or(hit.semantic_score),
                 quality_score: None,
                 lexical_score: hit.lexical_score,

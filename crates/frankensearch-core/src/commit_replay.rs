@@ -386,7 +386,15 @@ impl CommitReplayEngine {
 
         // Strict ordering check.
         if self.policy.strict_ordering && last_applied_seq > 0 {
-            let expected = last_applied_seq + 1;
+            let Some(expected) = last_applied_seq.checked_add(1) else {
+                return Some(CommitOutcome::Skipped {
+                    commit_seq: entry.commit_seq,
+                    reason: SkipReason::OutOfOrder {
+                        expected: last_applied_seq,
+                        got: entry.commit_seq,
+                    },
+                });
+            };
             if entry.commit_seq != expected {
                 return Some(CommitOutcome::Skipped {
                     commit_seq: entry.commit_seq,

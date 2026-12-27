@@ -209,8 +209,7 @@ impl NativeHnswHeader {
         })?;
 
         let point_count_wire = get_u64(bytes, 56);
-        let u32_id_space = u64::from(u32::MAX) + 1;
-        if point_count_wire > u32_id_space {
+        if point_count_wire > u64::from(u32::MAX) {
             return Err(native_hnsw_corrupted(
                 path,
                 "native HNSW point count exceeds u32 id space",

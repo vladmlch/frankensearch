@@ -561,6 +561,9 @@ fn pool_min_max(scores: impl Iterator<Item = f32>) -> (f32, f32) {
     let mut min = f32::INFINITY;
     let mut max = f32::NEG_INFINITY;
     for s in scores {
+        if !s.is_finite() {
+            continue;
+        }
         if s < min {
             min = s;
         }
@@ -576,9 +579,12 @@ fn pool_min_max(scores: impl Iterator<Item = f32>) -> (f32, f32) {
 /// spurious ranking signal from a flat tier).
 #[inline]
 fn minmax_norm(score: f32, min: f32, max: f32) -> f64 {
-    let range = max - min;
-    if range > 0.0 {
-        f64::from((score - min) / range)
+    if !score.is_finite() || !min.is_finite() || !max.is_finite() {
+        return 0.0;
+    }
+    let range = f64::from(max) - f64::from(min);
+    if range > 0.0 && range.is_finite() {
+        ((f64::from(score) - f64::from(min)) / range).clamp(0.0, 1.0)
     } else {
         0.0
     }
@@ -995,7 +1001,7 @@ pub fn fuse_by_strategy_for_vector_lane(
             limit,
             offset,
             config,
-            false,
+            true,
             vector_is_hash,
         ),
     };

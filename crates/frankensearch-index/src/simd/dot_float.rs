@@ -389,6 +389,17 @@ unsafe fn dot_product_f16_bytes_f32_fma_avx2(stored_bytes: &[u8], query: &[f32])
 #[doc(hidden)]
 #[must_use]
 pub fn dot_product_f16_bytes_f32_fma(stored_bytes: &[u8], query: &[f32]) -> f32 {
+    let expected = query
+        .len()
+        .checked_mul(2)
+        .expect("dot_product_f16_bytes_f32_fma length overflow");
+    assert_eq!(
+        stored_bytes.len(),
+        expected,
+        "stored_bytes length {} != 2 * query length {}",
+        stored_bytes.len(),
+        query.len()
+    );
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx2")

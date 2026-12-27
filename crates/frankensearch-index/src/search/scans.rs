@@ -474,7 +474,15 @@ impl VectorIndex {
         limit: usize,
         filter: Option<&dyn SearchFilter>,
     ) -> SearchResult<()> {
+        let mut latest_wal_by_doc: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::with_capacity(self.wal_entries.len());
         for (idx, entry) in self.wal_entries.iter().enumerate() {
+            latest_wal_by_doc.insert(entry.doc_id.as_str(), idx);
+        }
+        for (idx, entry) in self.wal_entries.iter().enumerate() {
+            if latest_wal_by_doc.get(entry.doc_id.as_str()).copied() != Some(idx) {
+                continue;
+            }
             if let Some(f) = filter {
                 if let Some(matches) = f.matches_doc_id_hash(entry.doc_id_hash, None) {
                     if !matches {

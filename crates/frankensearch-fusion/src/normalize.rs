@@ -49,8 +49,9 @@ pub fn min_max_normalize(scores: &mut [f32]) {
         return;
     }
 
-    let range = max - min;
-    if range.abs() <= NUMERIC_EPSILON {
+    let min_f64 = f64::from(min);
+    let range = f64::from(max) - min_f64;
+    if !range.is_finite() || range.abs() <= f64::from(NUMERIC_EPSILON) {
         for score in scores.iter_mut() {
             *score = if score.is_finite() {
                 DEGENERATE_VALUE
@@ -63,7 +64,10 @@ pub fn min_max_normalize(scores: &mut [f32]) {
 
     for score in scores.iter_mut() {
         if score.is_finite() {
-            *score = ((*score - min) / range).clamp(0.0, 1.0);
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                *score = (((f64::from(*score) - min_f64) / range).clamp(0.0, 1.0)) as f32;
+            }
         } else {
             *score = NON_FINITE_FALLBACK;
         }
@@ -469,7 +473,7 @@ impl AdaptiveNqcDenseWeight {
     /// no-op returning the neutral `1.0`.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.beta > 0.0
+        self.beta.is_finite() && self.beta > 0.0
     }
 
     /// The dense-tier multiplier for a query with NQC `cv`, using the sketch built from prior
@@ -526,28 +530,29 @@ impl AdaptiveNqcDenseWeight {
 /// mapped to `0.0`. If standard deviation is effectively zero, finite values
 /// are mapped to `0.5`.
 pub fn z_score_normalize(scores: &mut [f32]) {
-    let mut count = 0.0_f32;
-    let mut mean = 0.0_f32;
-    let mut m2 = 0.0_f32;
+    let mut count = 0.0_f64;
+    let mut mean = 0.0_f64;
+    let mut m2 = 0.0_f64;
 
-    // Welford running variance for numerical stability.
+    // Welford running variance in f64 for numerical stability on extreme f32 inputs.
     for &value in scores.iter() {
         if value.is_finite() {
+            let v = f64::from(value);
             count += 1.0;
-            let delta = value - mean;
+            let delta = v - mean;
             mean += delta / count;
-            let delta2 = value - mean;
+            let delta2 = v - mean;
             m2 += delta * delta2;
         }
     }
 
-    if count <= NUMERIC_EPSILON {
+    if count <= f64::from(NUMERIC_EPSILON) {
         scores.fill(NON_FINITE_FALLBACK);
         return;
     }
 
     let std_dev = (m2 / count).sqrt();
-    if std_dev <= NUMERIC_EPSILON {
+    if !std_dev.is_finite() || std_dev <= f64::from(NUMERIC_EPSILON) {
         for score in scores.iter_mut() {
             *score = if score.is_finite() {
                 DEGENERATE_VALUE
@@ -558,12 +563,16 @@ pub fn z_score_normalize(scores: &mut [f32]) {
         return;
     }
 
-    let denominator = 2.0 * Z_SCORE_CLIP_SIGMAS;
+    let clip = f64::from(Z_SCORE_CLIP_SIGMAS);
+    let denominator = 2.0 * clip;
     for score in scores.iter_mut() {
         if score.is_finite() {
-            let z = (*score - mean) / std_dev;
-            let clipped = z.clamp(-Z_SCORE_CLIP_SIGMAS, Z_SCORE_CLIP_SIGMAS);
-            *score = (clipped + Z_SCORE_CLIP_SIGMAS) / denominator;
+            let z = (f64::from(*score) - mean) / std_dev;
+            let clipped = z.clamp(-clip, clip);
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                *score = ((clipped + clip) / denominator) as f32;
+            }
         } else {
             *score = NON_FINITE_FALLBACK;
         }

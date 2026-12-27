@@ -214,6 +214,7 @@ pub async fn rerank_step_with_combine(
 
     // Apply rerank scores to the original candidates using `original_rank`.
     // This keeps scores aligned with the correct doc_id even after the reranker sorts its output.
+    let mut applied_any = false;
     for score in scores {
         let candidate_idx = included_indices.as_ref().map_or_else(
             || (score.original_rank < rerank_docs.len()).then_some(score.original_rank),
@@ -241,6 +242,7 @@ pub async fn rerank_step_with_combine(
             }
             candidates[candidate_idx].rerank_score = Some(score.score);
             candidates[candidate_idx].source = ScoreSource::Reranked;
+            applied_any = true;
 
             if let Some(explanation) = &mut candidates[candidate_idx].explanation {
                 explanation.final_score = f64::from(score.score);
@@ -262,6 +264,11 @@ pub async fn rerank_step_with_combine(
                 "reranker returned original_rank outside included candidates"
             );
         }
+    }
+
+    if !applied_any {
+        tracing::warn!("reranker produced zero applicable finite scores — preserving retrieval order");
+        return Ok(());
     }
 
     // Re-order the reranked portion per the chosen combine strategy. Non-reranked

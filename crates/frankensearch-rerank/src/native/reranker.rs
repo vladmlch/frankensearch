@@ -213,10 +213,14 @@ impl NativeReranker {
                     rerank_checkpoint(&child)
                 })?;
                 scores.sort_by(|lhs, rhs| {
-                    rhs.score
-                        .total_cmp(&lhs.score)
-                        .then_with(|| lhs.original_rank.cmp(&rhs.original_rank))
-                        .then_with(|| lhs.doc_id.cmp(&rhs.doc_id))
+                    match (lhs.score.is_finite(), rhs.score.is_finite()) {
+                        (true, false) => std::cmp::Ordering::Less,
+                        (false, true) => std::cmp::Ordering::Greater,
+                        (false, false) => std::cmp::Ordering::Equal,
+                        (true, true) => rhs.score.total_cmp(&lhs.score),
+                    }
+                    .then_with(|| lhs.original_rank.cmp(&rhs.original_rank))
+                    .then_with(|| lhs.doc_id.cmp(&rhs.doc_id))
                 });
                 rerank_checkpoint(&child)?;
                 rerank_checkpoint(&request_cx)?;

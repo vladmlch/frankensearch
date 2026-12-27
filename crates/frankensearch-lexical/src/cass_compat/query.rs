@@ -476,7 +476,7 @@ where
             '-' if current_word.is_empty() => {
                 push_token(&mut tokens, CassQueryToken::Not)?;
             }
-            ' ' | '\t' | '\n' => {
+            c if c.is_whitespace() => {
                 if !current_word.is_empty() {
                     let word = std::mem::take(&mut current_word);
                     let token = cass_classify_query_word(word);

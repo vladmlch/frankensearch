@@ -736,13 +736,16 @@ impl RefreshWorker {
 
         let fast_sequence =
             next_generation_sequence(fast_admitted.as_ref().map(|tier| &tier.owner))?;
-        let fast_artifact_bundle = artifact_identity_for(self.fast_embedder.as_ref())?;
-        let fast_generation = ArtifactGenerationIdentityV1::new(
-            fast_sequence,
-            generation_nonce(&self.config.index_dir, "fast", fast_sequence),
+        let quality_next_sequence =
+            next_generation_sequence(quality_admitted.as_ref().map(|tier| &tier.owner))?;
+        let shared_sequence = fast_sequence.max(quality_next_sequence);
+        let shared_generation = ArtifactGenerationIdentityV1::new(
+            shared_sequence,
+            generation_nonce(&self.config.index_dir, "generation", shared_sequence),
         )?;
+        let fast_artifact_bundle = artifact_identity_for(self.fast_embedder.as_ref())?;
         let fast_binding =
-            FsviV2IdentityBinding::new(fast_generation, fast_artifact_bundle.freeze()?)?;
+            FsviV2IdentityBinding::new(shared_generation, fast_artifact_bundle.freeze()?)?;
         let mut fast_writer = VectorIndex::create_v2(&staged_fast, fast_binding.clone())?
             .with_publication_nonce(publication_nonce);
         for (doc_id, (fast_vector, _)) in &merged {
@@ -768,14 +771,8 @@ impl RefreshWorker {
                     reason: "quality rows were merged without a quality embedder".to_owned(),
                 });
             };
-            let quality_sequence =
-                next_generation_sequence(quality_admitted.as_ref().map(|tier| &tier.owner))?;
             let quality_bundle = artifact_identity_for(quality_embedder.as_ref())?;
-            let quality_generation = ArtifactGenerationIdentityV1::new(
-                quality_sequence,
-                generation_nonce(&self.config.index_dir, "quality", quality_sequence),
-            )?;
-            let binding = FsviV2IdentityBinding::new(quality_generation, quality_bundle.freeze()?)?;
+            let binding = FsviV2IdentityBinding::new(shared_generation, quality_bundle.freeze()?)?;
             let mut quality_writer = VectorIndex::create_v2(&staged_quality, binding.clone())?
                 .with_publication_nonce(publication_nonce);
             for (doc_id, vector) in quality_rows {
@@ -798,10 +795,15 @@ impl RefreshWorker {
             &fast_binding,
             quality_binding.as_ref(),
         )?;
-        debug_assert!(index.fast_identity_is_attested());
-        // The staged pair shares one nonce by construction, so admission must
-        // never have silently degraded the quality tier (round-2 hardening).
-        debug_assert_eq!(quality_binding.is_some(), index.has_quality_index());
+        if !index.fast_identity_is_attested()
+            || quality_binding.is_some() != index.has_quality_index()
+        {
+            return Err(SearchError::IndexCorrupted {
+                path: staged_fast,
+                detail: "re-admitted staged v2 generation failed tier/attestation completeness check"
+                    .to_owned(),
+            });
+        }
 
         info!(
             target: "frankensearch.refresh",

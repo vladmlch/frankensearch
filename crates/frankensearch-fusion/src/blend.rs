@@ -33,8 +33,8 @@ const ALIGNED_UNIQUE_BLEND_MIN_HITS: usize = 10_000;
 /// when the operation can be fused into the consumer loop.
 #[derive(Debug, Clone, Copy)]
 struct NormBounds {
-    min: f32,
-    range: f32,
+    min: f64,
+    range: f64,
     saw_finite: bool,
 }
 
@@ -53,9 +53,9 @@ impl NormBounds {
             }
         }
 
-        let range = max - min;
+        let range = f64::from(max) - f64::from(min);
         Self {
-            min,
+            min: f64::from(min),
             range,
             saw_finite,
         }
@@ -67,12 +67,13 @@ impl NormBounds {
         if !self.saw_finite || !score.is_finite() {
             return NON_FINITE_SCORE_FALLBACK;
         }
-        if self.range > f32::EPSILON {
-            (score - self.min) / self.range
+        if self.range.is_finite() && self.range > f64::from(f32::EPSILON) {
+            #[allow(clippy::cast_possible_truncation)]
+            let norm = ((f64::from(score) - self.min) / self.range).clamp(0.0, 1.0) as f32;
+            norm
         } else {
             1.0
         }
-        .clamp(0.0, 1.0)
     }
 }
 

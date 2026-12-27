@@ -415,12 +415,21 @@ fn quarantine_torn_wal_header(path: &Path, cause: SearchError) -> SearchResult<(
     // a different dimension or quantization is evidence of a mismatch, and
     // later versions use their own checksums. Neither is a torn v1 header.
     let mut header = [0; WAL_HEADER_SIZE];
-    match live.file.read_exact(&mut header) {
-        Ok(()) => (),
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Err(cause),
-        Err(error) => return Err(error.into()),
+    let mut read_total = 0usize;
+    while read_total < WAL_HEADER_SIZE {
+        match live.file.read(&mut header[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
     }
-    if other_wal_version(&header).is_some() || legacy_header_crc_matches(&header) {
+    if other_wal_version(&header[..read_total]).is_some()
+        || (read_total == WAL_HEADER_SIZE && legacy_header_crc_matches(&header))
+    {
+        return Err(cause);
+    }
+    if !locked_wal_file_is_selected(&live.file, path)? {
         return Err(cause);
     }
     let quarantine = stage_quarantine_path(path, "corrupt")?;
@@ -491,8 +500,11 @@ fn parse_wal_header(
     if header[..4] != WAL_MAGIC {
         return Err(wal_corrupted(path, "bad magic bytes"));
     }
+    if !legacy_header_crc_matches(header) {
+        return Err(wal_corrupted(path, "header CRC mismatch"));
+    }
     let dimension = u32::from_le_bytes([data[6], data[7], data[8], data[9]]) as usize;
-    if dimension != expected_dimension {
+    if dimension == 0 || dimension != expected_dimension {
         return Err(wal_corrupted(
             path,
             format!("dimension mismatch: expected {expected_dimension}, got {dimension}"),
@@ -505,9 +517,6 @@ fn parse_wal_header(
     }
     let compaction_gen = data[11];
     // reserved: data[12..16]
-    if !legacy_header_crc_matches(header) {
-        return Err(wal_corrupted(path, "header CRC mismatch"));
-    }
     Ok(compaction_gen)
 }
 
@@ -604,19 +613,16 @@ fn parse_batch(
 /// the entries. Append paths only need the generation and durable prefix length;
 /// cloning every document id and embedding for that metadata is quadratic
 /// allocation/copying overhead on large sidecars.
-pub(super) fn scan_wal_generation_and_valid_len(
+fn scan_wal_generation_and_valid_len_bytes(
+    data: &[u8],
     path: &Path,
     expected_dimension: usize,
     quantization: Quantization,
 ) -> SearchResult<(u8, u64)> {
-    if !path.exists() {
-        return Ok((0, 0));
-    }
-    let data = std::fs::read(path)?;
     if data.len() < WAL_HEADER_SIZE {
         return Ok((0, 0));
     }
-    let compaction_gen = parse_wal_header(&data, expected_dimension, quantization, path)?;
+    let compaction_gen = parse_wal_header(data, expected_dimension, quantization, path)?;
     let vector_bytes = expected_dimension * quantization.bytes_per_element();
     let mut cursor = WAL_HEADER_SIZE;
     while cursor + 8 <= data.len() {
@@ -626,6 +632,18 @@ pub(super) fn scan_wal_generation_and_valid_len(
         }
     }
     Ok((compaction_gen, cursor as u64))
+}
+
+pub(super) fn scan_wal_generation_and_valid_len(
+    path: &Path,
+    expected_dimension: usize,
+    quantization: Quantization,
+) -> SearchResult<(u8, u64)> {
+    if !path.exists() {
+        return Ok((0, 0));
+    }
+    let data = std::fs::read(path)?;
+    scan_wal_generation_and_valid_len_bytes(&data, path, expected_dimension, quantization)
 }
 
 pub(super) fn decode_vector(
@@ -907,16 +925,21 @@ fn append_wal_batch_impl(
             // create_new check above and this open. If that happens, we create
             // a new empty file, which `existing_len` check below will catch
             // and initialize with a header.
-            let file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(wal_path)?;
+            let file = open_wal_regular_file(
+                wal_path,
+                OpenOptions::new().read(true).write(true).create(true).truncate(false),
+            )?;
             // Before any length is observed or offset resolved: a second
             // appender that reads the end offset concurrently would clobber
             // this batch, and the refusal must happen before a single byte
             // of this one is written.
             let mut writer = acquire_wal_writer_lock(wal_path, file)?;
+            if !locked_wal_file_is_selected(&writer.file, wal_path)? {
+                return Err(SearchError::Io(std::io::Error::other(format!(
+                    "WAL sidecar replaced before lock acquisition: {}",
+                    wal_path.display()
+                ))));
+            }
             let existing_len = writer.file.metadata()?.len();
             if let Err(error) = validate_live_main_guard(live_main_guard) {
                 if existing_len == 0 {
@@ -944,8 +967,15 @@ fn append_wal_batch_impl(
                 // way the dirent needs the same parent sync as a fresh create.
                 created_fresh = true;
             } else {
-                let (existing_generation, valid_len) =
-                    scan_wal_generation_and_valid_len(wal_path, dimension, quantization)?;
+                writer.file.seek(std::io::SeekFrom::Start(0))?;
+                let mut existing_bytes = Vec::new();
+                writer.file.read_to_end(&mut existing_bytes)?;
+                let (existing_generation, valid_len) = scan_wal_generation_and_valid_len_bytes(
+                    &existing_bytes,
+                    wal_path,
+                    dimension,
+                    quantization,
+                )?;
                 if existing_generation != compaction_gen {
                     return Err(SearchError::InvalidConfig {
                         field: "wal.compaction_gen".to_owned(),

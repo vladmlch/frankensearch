@@ -260,6 +260,16 @@ unsafe fn dot_i8x4_i8_avx2_maddubs(stored_rows: &[i8], query: &[i8], q_bias128: 
 #[doc(hidden)]
 #[must_use]
 pub fn dot_i8x4_i8_maddubs(stored_rows: &[i8], query: &[i8], q_bias128: i32) -> [i32; 4] {
+    let required = query
+        .len()
+        .checked_mul(4)
+        .expect("dot_i8x4_i8_maddubs length overflow");
+    assert!(
+        stored_rows.len() >= required,
+        "stored_rows length {} < 4 * query length {}",
+        stored_rows.len(),
+        query.len()
+    );
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx2") {
@@ -528,8 +538,9 @@ pub fn dot_i8_i8_generic(stored: &[i8], query: &[i8]) -> i32 {
     let mut acc2 = i32x8::splat(0);
     let mut acc3 = i32x8::splat(0);
 
-    let (s32, s_rem32) = stored.as_chunks::<32>();
-    let (q32, q_rem32) = query.as_chunks::<32>();
+    let n = stored.len().min(query.len());
+    let (s32, s_rem32) = stored[..n].as_chunks::<32>();
+    let (q32, q_rem32) = query[..n].as_chunks::<32>();
     for (s, q) in s32.iter().zip(q32) {
         acc0 += w8::<0>(s).widening_mul(w8::<0>(q));
         acc1 += w8::<8>(s).widening_mul(w8::<8>(q));

@@ -780,8 +780,28 @@ impl AuthorityPublisherV1<'_> {
             None => ReconcileOutcomeV1::NotCommitted,
             Some(slot) if Some(slot) == expected_target => ReconcileOutcomeV1::NotCommitted,
             Some(slot) if slot.authority == permit.candidate => {
-                // Locally committed. Prove or advance the floor, then make
-                // sure the owner frame records completion.
+                // Locally committed. First check whether a newer local head has
+                // already superseded this candidate (including CooperativeLocal
+                // where `floor` is None) so we never clobber a newer attempt's
+                // owner frame.
+                let pair = match decode_pair(&guard.authority_image.bytes, self.root_id) {
+                    Ok(pair) => pair,
+                    Err(error) => return Ok(ReconcileOutcomeV1::RepairRequired(error)),
+                };
+                if let Ok(Some(head)) = resolve_authority_slots_with_profile_v1(
+                    pair.first,
+                    pair.second,
+                    None,
+                    None,
+                    GenerationRootSecurityProfileV1::CooperativeLocal,
+                    None,
+                ) && head.authority.sequence > permit.candidate.sequence
+                {
+                    let _ = guard.release();
+                    return Ok(ReconcileOutcomeV1::CommittedThenSuperseded { head });
+                }
+                // Prove or advance the floor, then make sure the owner frame
+                // records completion.
                 let floor_receipt = match floor {
                     None => None,
                     Some(provider) => match provider.load(self.root_id) {
@@ -856,6 +876,25 @@ impl AuthorityPublisherV1<'_> {
                 ReconcileOutcomeV1::Committed {
                     slot,
                     floor: floor_receipt,
+                }
+            }
+            Some(observed) if observed.authority.sequence > permit.candidate.sequence => {
+                let pair = match decode_pair(&guard.authority_image.bytes, self.root_id) {
+                    Ok(pair) => pair,
+                    Err(error) => return Ok(ReconcileOutcomeV1::RepairRequired(error)),
+                };
+                match resolve_authority_slots_with_profile_v1(
+                    pair.first,
+                    pair.second,
+                    None,
+                    None,
+                    GenerationRootSecurityProfileV1::CooperativeLocal,
+                    None,
+                ) {
+                    Ok(Some(head)) if head.authority.sequence > permit.candidate.sequence => {
+                        ReconcileOutcomeV1::CommittedThenSuperseded { head }
+                    }
+                    _ => ReconcileOutcomeV1::Fork { observed },
                 }
             }
             Some(observed) => ReconcileOutcomeV1::Fork { observed },

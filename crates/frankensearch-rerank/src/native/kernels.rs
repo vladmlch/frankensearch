@@ -187,9 +187,35 @@ pub(super) fn scalar_exp_fma(input: f32) -> f32 {
 /// unchanged by the scale: `exp(scale·(x − max)) == exp(scale·x)/exp(scale·max)`.
 fn softmax_row_fused(row: &mut [f32], scale: f32) {
     let n = row.len();
+    if n == 0 {
+        return;
+    }
     let mut max_raw = f32::NEG_INFINITY;
+    let mut has_nan = false;
+    let mut pos_inf_count = 0usize;
     for &x in row.iter() {
-        max_raw = max_raw.max(x);
+        if x.is_nan() {
+            has_nan = true;
+        } else if x == f32::INFINITY {
+            pos_inf_count += 1;
+            max_raw = f32::INFINITY;
+        } else if x > max_raw {
+            max_raw = x;
+        }
+    }
+    if has_nan || max_raw == f32::NEG_INFINITY || !scale.is_finite() {
+        #[allow(clippy::cast_precision_loss)]
+        let uniform = 1.0 / (n as f32);
+        row.fill(uniform);
+        return;
+    }
+    if pos_inf_count > 0 {
+        #[allow(clippy::cast_precision_loss)]
+        let weight = 1.0 / (pos_inf_count as f32);
+        for x in row.iter_mut() {
+            *x = if *x == f32::INFINITY { weight } else { 0.0 };
+        }
+        return;
     }
     let max_v = f32x8::splat(max_raw);
     let scale_v = f32x8::splat(scale);
@@ -294,6 +320,9 @@ fn gelu_vec8(x: f32x8) -> f32x8 {
 /// Scalar GELU matching [`gelu_vec8`] (same A–S erf) for the < 8-element tail.
 #[inline]
 fn gelu_scalar(x: f32) -> f32 {
+    if x.is_infinite() {
+        return if x.is_sign_positive() { x } else { 0.0 };
+    }
     const C: f32 = std::f32::consts::FRAC_1_SQRT_2;
     let z = x * C;
     let az = z.abs();

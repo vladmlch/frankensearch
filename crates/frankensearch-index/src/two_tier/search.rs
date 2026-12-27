@@ -533,10 +533,12 @@ impl TwoTierIndex {
             if found_score.is_none() {
                 let fast_idx = if hit.index == u32::MAX {
                     self.fast_tier().find_index_by_doc_id(&hit.doc_id)?
-                } else if (hit.index as usize) < self.fast_tier().record_count() {
+                } else if (hit.index as usize) < self.fast_tier().record_count()
+                    && self.fast_tier().doc_id_at(hit.index as usize)? == hit.doc_id
+                {
                     Some(hit.index as usize)
                 } else {
-                    None
+                    self.fast_tier().find_index_by_doc_id(&hit.doc_id)?
                 };
 
                 if let Some(idx) = fast_idx {

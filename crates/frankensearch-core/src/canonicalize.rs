@@ -240,7 +240,7 @@ fn push_collapsed_code_block(
 ) {
     use std::fmt::Write as _;
 
-    let collapse = lines.len() > head + tail;
+    let collapse = lines.len() > head.saturating_add(tail);
     out.push('[');
     if lang.is_empty() {
         out.push_str("code");
@@ -263,7 +263,7 @@ fn push_collapsed_code_block(
 /// Pre-direct-append form retained as the exact same-binary comparator.
 #[cfg(any(test, feature = "bench-internals"))]
 fn collapse_code_block(lang: &str, lines: &[&str], head: usize, tail: usize) -> String {
-    let collapse = lines.len() > head + tail;
+    let collapse = lines.len() > head.saturating_add(tail);
     let label_len = if lang.is_empty() { 4 } else { 6 + lang.len() };
     let kept_bytes: usize = if collapse {
         lines
@@ -293,7 +293,7 @@ pub fn collapse_code_block_slow(lang: &str, lines: &[&str], head: usize, tail: u
         format!("code: {lang}")
     };
 
-    if lines.len() <= head + tail {
+    if lines.len() <= head.saturating_add(tail) {
         format!("[{lang_label}]\n{}", lines.join("\n"))
     } else {
         let head_part: Vec<_> = lines.iter().take(head).copied().collect();

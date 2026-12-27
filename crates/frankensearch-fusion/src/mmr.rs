@@ -270,11 +270,12 @@ fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
     }
 
     let denom = norm_a.sqrt() * norm_b.sqrt();
-    if denom < f64::EPSILON {
+    if !dot.is_finite() || !denom.is_finite() || denom < f64::EPSILON {
         return 0.0;
     }
 
-    dot / denom
+    let sim = dot / denom;
+    if sim.is_finite() { sim } else { 0.0 }
 }
 
 /// Cosine similarity using **precomputed** L2 norms (`root_a` = `(Σ aᵢ²).sqrt()`,

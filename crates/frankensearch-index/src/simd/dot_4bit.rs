@@ -110,7 +110,7 @@ pub(super) unsafe fn dot_4bit_prepared_avx2(stored: &[u8], query: &PreparedQuery
         _mm256_set1_epi16, _mm256_setzero_si256, _mm256_slli_epi16, _mm256_srai_epi16,
     };
     let chunks = stored.len() / 16;
-    let n = chunks.min(query.low.len());
+    let n = chunks.min(query.low.len()).min(query.high.len());
     let mut sum = 0_i32;
     // SAFETY: avx2 guaranteed by the caller; every load is bounded by `i < n`
     // (`n ≤ stored.len()/16`); the scalar tail covers the remainder.
@@ -234,12 +234,12 @@ pub fn dot_4bit_prepared_generic(stored: &[u8], query: &PreparedQuery4bit) -> i3
         acc += s_low * *q_low + s_high * *q_high;
         pending += 1;
         if pending == 16 {
-            sum += i32::from(acc.reduce_add());
+            sum += acc.to_array().into_iter().map(i32::from).sum::<i32>();
             acc = i16x16::splat(0);
             pending = 0;
         }
     }
-    sum += i32::from(acc.reduce_add());
+    sum += acc.to_array().into_iter().map(i32::from).sum::<i32>();
     for (sb, &(qlo, qhi)) in s_rem.iter().zip(&query.tail) {
         sum += nibble_lo(*sb) * qlo + nibble_hi(*sb) * qhi;
     }
