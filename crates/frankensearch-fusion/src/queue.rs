@@ -635,6 +635,15 @@ impl EmbeddingQueue {
                 state.known_hashes.remove(&doc_id);
             }
         }
+        let max_order_len = limit.saturating_mul(2).max(16);
+        if state.known_hash_order.len() > max_order_len {
+            let known_hashes = &state.known_hashes;
+            state.known_hash_order.retain(|(doc_id, seq)| {
+                known_hashes
+                    .get(doc_id)
+                    .is_some_and(|entry| entry.sequence == *seq)
+            });
+        }
     }
 }
 

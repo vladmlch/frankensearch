@@ -518,6 +518,11 @@ impl VectorIndex {
             if passed {
                 let vector_bytes = &self.data[vector_offset..vector_offset + partial_bytes];
                 let score = dot(vector_bytes, query_truncated)?;
+                if !score.is_finite() {
+                    record_offset += 16;
+                    vector_offset += stride;
+                    continue;
+                }
                 // Cutoff fast-path: skip the insert_mrl_candidate call for scores
                 // that cannot enter the full bounded heap (same guard the exact
                 // scan + int8 pass-1 use).
@@ -549,8 +554,19 @@ impl VectorIndex {
         // Multiple WAL versions are one public document. Keep only the best
         // truncated representative before bounded candidate selection so an
         // older version cannot displace another document's rescoring slot.
-        let mut best_by_doc_id = HashMap::with_capacity(self.wal_entries.len());
+        if self.wal_entries.is_empty() {
+            return Ok(());
+        }
+        // Latest-wins semantics: keep only the latest append-order WAL entry per doc_id.
+        let mut latest_wal_by_doc: HashMap<&str, usize> =
+            HashMap::with_capacity(self.wal_entries.len());
         for (idx, entry) in self.wal_entries.iter().enumerate() {
+            latest_wal_by_doc.insert(entry.doc_id.as_str(), idx);
+        }
+        for (idx, entry) in self.wal_entries.iter().enumerate() {
+            if latest_wal_by_doc.get(entry.doc_id.as_str()).copied() != Some(idx) {
+                continue;
+            }
             if let Some(f) = filter {
                 if let Some(matches) = f.matches_doc_id_hash(entry.doc_id_hash, None) {
                     if !matches {
@@ -560,32 +576,20 @@ impl VectorIndex {
                     continue;
                 }
             }
-            // WAL embeddings are f32 in memory — truncate to search_dims.
             let truncated_emb = &entry.embedding[..search_dims.min(entry.embedding.len())];
             let truncated_query = &query_truncated[..truncated_emb.len()];
             let score = dot_product_f32_f32(truncated_emb, truncated_query)?;
-
-            // Guard: corrupt WAL embeddings (e.g. from crash recovery) can
-            // produce NaN/Inf scores. Skip them rather than polluting results.
             if !score.is_finite() {
                 continue;
             }
-
-            let candidate = MrlHeapEntry {
-                index: to_wal_index(idx),
-                score,
-            };
-            best_by_doc_id
-                .entry(entry.doc_id.as_str())
-                .and_modify(|current: &mut MrlHeapEntry| {
-                    if score > current.score {
-                        *current = candidate;
-                    }
-                })
-                .or_insert(candidate);
-        }
-        for candidate in best_by_doc_id.into_values() {
-            insert_mrl_candidate(heap, candidate, limit);
+            insert_mrl_candidate(
+                heap,
+                MrlHeapEntry {
+                    index: to_wal_index(idx),
+                    score,
+                },
+                limit,
+            );
         }
         Ok(())
     }

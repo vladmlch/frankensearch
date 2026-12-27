@@ -474,6 +474,9 @@ impl VectorIndex {
         limit: usize,
         filter: Option<&dyn SearchFilter>,
     ) -> SearchResult<()> {
+        if self.wal_entries.is_empty() {
+            return Ok(());
+        }
         let mut latest_wal_by_doc: std::collections::HashMap<&str, usize> =
             std::collections::HashMap::with_capacity(self.wal_entries.len());
         for (idx, entry) in self.wal_entries.iter().enumerate() {

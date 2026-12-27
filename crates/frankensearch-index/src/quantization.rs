@@ -99,7 +99,7 @@ impl ScalarQuantizer {
                     return 0.0;
                 }
                 let range = mx - *mn;
-                if !range.is_finite() || (range / 255.0) < f32::EPSILON {
+                if !range.is_finite() || range < f32::EPSILON {
                     0.0 // constant or degenerate dimension
                 } else {
                     range / 255.0

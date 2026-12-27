@@ -458,11 +458,14 @@ impl CircuitBreaker {
     /// invalidating every outstanding probe permit. Returns evidence records
     /// for the state transition.
     pub fn force_open(&self) -> Vec<EvidenceRecord> {
-        self.transition_state(CircuitState::Open);
-        self.last_trip_time_ms
-            .store(self.elapsed_ms(), Ordering::Release);
-        self.consecutive_failures.store(0, Ordering::Release);
-        self.trip_count.fetch_add(1, Ordering::Relaxed);
+        {
+            let _state_guard = self.lock_state();
+            self.transition_state_locked(CircuitState::Open);
+            self.last_trip_time_ms
+                .store(self.elapsed_ms(), Ordering::Release);
+            self.consecutive_failures.store(0, Ordering::Release);
+            self.trip_count.fetch_add(1, Ordering::Relaxed);
+        }
 
         let evidence = EvidenceRecord::new(
             EvidenceEventType::Transition,
@@ -484,10 +487,13 @@ impl CircuitBreaker {
     /// invalidating every outstanding probe permit. Returns evidence records
     /// for the state transition.
     pub fn force_close(&self) -> Vec<EvidenceRecord> {
-        self.transition_state(CircuitState::Closed);
-        self.consecutive_failures.store(0, Ordering::Release);
-        self.consecutive_successes.store(0, Ordering::Release);
-        self.reset_count.fetch_add(1, Ordering::Relaxed);
+        {
+            let _state_guard = self.lock_state();
+            self.transition_state_locked(CircuitState::Closed);
+            self.consecutive_failures.store(0, Ordering::Release);
+            self.consecutive_successes.store(0, Ordering::Release);
+            self.reset_count.fetch_add(1, Ordering::Relaxed);
+        }
 
         let evidence = EvidenceRecord::new(
             EvidenceEventType::Transition,
@@ -581,8 +587,7 @@ impl CircuitBreaker {
         }
     }
 
-    fn transition_state(&self, target: CircuitState) {
-        let _state_guard = self.lock_state();
+    fn transition_state_locked(&self, target: CircuitState) {
         loop {
             let packed = self.state.load(Ordering::Acquire);
             let (_, epoch, _) = Self::unpack_state(packed);
@@ -595,6 +600,12 @@ impl CircuitBreaker {
                 return;
             }
         }
+    }
+
+    #[allow(dead_code)]
+    fn transition_state(&self, target: CircuitState) {
+        let _state_guard = self.lock_state();
+        self.transition_state_locked(target);
     }
 
     fn release_probe(&self, probe_epoch: u64) {

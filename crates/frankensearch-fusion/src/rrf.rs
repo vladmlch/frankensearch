@@ -1001,7 +1001,7 @@ pub fn fuse_by_strategy_for_vector_lane(
             limit,
             offset,
             config,
-            true,
+            true, // dedup_semantic
             vector_is_hash,
         ),
     };

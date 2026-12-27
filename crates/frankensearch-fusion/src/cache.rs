@@ -113,9 +113,12 @@ impl IndexSentinel {
             reason: e.to_string(),
         })?;
         {
-            let mut file = std::fs::File::create(&path)?;
+            let tmp_path = dir.join(format!("{SENTINEL_FILENAME}.tmp.{}", std::process::id()));
+            let mut file = std::fs::File::create(&tmp_path)?;
             std::io::Write::write_all(&mut file, json.as_bytes())?;
             file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, &path)?;
         }
         debug!(
             target: "frankensearch.cache",
@@ -136,10 +139,11 @@ impl IndexSentinel {
     /// or `SearchError::InvalidConfig` for malformed JSON.
     pub fn read_from(dir: &Path) -> SearchResult<Option<Self>> {
         let path = dir.join(SENTINEL_FILENAME);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let data = std::fs::read_to_string(&path)?;
+        let data = match std::fs::read_to_string(&path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
         let sentinel: Self =
             serde_json::from_str(&data).map_err(|e| SearchError::InvalidConfig {
                 field: "sentinel".to_owned(),

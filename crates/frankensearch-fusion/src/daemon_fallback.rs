@@ -262,7 +262,7 @@ impl DaemonState {
             _ => None,
         };
         let backoff = config.backoff_for_attempt(self.consecutive_failures, retry_after);
-        self.next_retry_at = Some(Instant::now() + backoff);
+        self.next_retry_at = Instant::now().checked_add(backoff);
     }
 }
 

@@ -237,7 +237,6 @@ impl PhaseGate {
         if self.is_expired() {
             evidence.extend(self.reset());
         }
-        self.last_updated = Some(std::time::Instant::now());
 
         if !self.config.enabled || self.decision.is_some() || self.evidence_closed {
             return evidence;
@@ -247,6 +246,7 @@ impl PhaseGate {
         if !delta.is_finite() {
             return evidence;
         }
+        self.last_updated = Some(std::time::Instant::now());
         self.observations += 1;
 
         let refine_factor = self.compute_e_factor(delta, obs.user_signal);

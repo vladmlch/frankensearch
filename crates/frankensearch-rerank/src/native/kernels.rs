@@ -203,13 +203,13 @@ fn softmax_row_fused(row: &mut [f32], scale: f32) {
             max_raw = x;
         }
     }
-    if has_nan || max_raw == f32::NEG_INFINITY || !scale.is_finite() {
+    if has_nan || max_raw == f32::NEG_INFINITY || !scale.is_finite() || scale == 0.0 {
         #[allow(clippy::cast_precision_loss)]
         let uniform = 1.0 / (n as f32);
         row.fill(uniform);
         return;
     }
-    if pos_inf_count > 0 {
+    if pos_inf_count > 0 && scale > 0.0 {
         #[allow(clippy::cast_precision_loss)]
         let weight = 1.0 / (pos_inf_count as f32);
         for x in row.iter_mut() {

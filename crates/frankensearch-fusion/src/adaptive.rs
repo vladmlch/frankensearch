@@ -237,7 +237,17 @@ impl std::fmt::Debug for AdaptiveFusion {
 impl AdaptiveFusion {
     /// Create adaptive fusion with the given configuration.
     #[must_use]
-    pub fn new(config: AdaptiveConfig) -> Self {
+    pub fn new(mut config: AdaptiveConfig) -> Self {
+        if !config.blend_min.is_finite() || !config.blend_max.is_finite() || config.blend_min > config.blend_max {
+            let def = AdaptiveConfig::default();
+            config.blend_min = def.blend_min;
+            config.blend_max = def.blend_max;
+        }
+        if !config.k_min.is_finite() || !config.k_max.is_finite() || config.k_min > config.k_max {
+            let def = AdaptiveConfig::default();
+            config.k_min = def.k_min;
+            config.k_max = def.k_max;
+        }
         Self {
             config,
             state: Mutex::new(AdaptiveState::default()),
@@ -334,6 +344,11 @@ impl AdaptiveFusion {
     ) -> EvidenceEvent {
         let mut state = self.lock_state();
 
+        let observed_k = if observed_k.is_finite() {
+            observed_k.clamp(self.config.k_min, self.config.k_max)
+        } else {
+            self.config.k_min
+        };
         // Update per-class posterior.
         let class_state = state.per_class.entry(query_class).or_default();
         class_state.k.update(observed_k);
