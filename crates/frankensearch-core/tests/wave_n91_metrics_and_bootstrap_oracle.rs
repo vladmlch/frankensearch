@@ -33,6 +33,11 @@ fn bootstrap_compare_rejects_out_of_range_confidence_and_non_finite_inputs() {
     assert!((res.mean_diff - 0.4).abs() < 1e-12, "mean_diff={}", res.mean_diff);
     assert!((res.ci_lower - 0.4).abs() < 1e-12, "ci_lower={}", res.ci_lower);
     assert!((res.ci_upper - 0.4).abs() < 1e-12, "ci_upper={}", res.ci_upper);
+    // Exact analytical p-value for constant +0.4 shift across 500 resamples: count_extreme=0 => (0+1)/(500+1) = 1/501.
+    // Directly kills N91-BH-FS-02 (count_extreme / (n+1) => 0.0) and M8-5d6466bd76e8 ((count_extreme+1)*(n+1) => 501.0).
+    assert!((res.p_value - (1.0 / 501.0)).abs() < 1e-12, "p_value={} expected={}", res.p_value, 1.0 / 501.0);
+    let zero_diff = bootstrap_compare(&a, &a, 0.95, 200, 7).expect("identical samples must return Some");
+    assert!((zero_diff.p_value - 1.0).abs() < 1e-12, "zero-diff p_value={}", zero_diff.p_value);
 
     // Determinism & antisymmetry metamorphic invariants:
     let res_same = bootstrap_compare(&a, &b, 0.95, 500, 7).unwrap();

@@ -1169,7 +1169,14 @@ fn event_validator_accepts_valid_reason_code() {
     let mut event = make_valid_event();
     event.outcome = Some(E2eOutcome::Fail);
     event.reason_code = Some("e2e.oracle.ordering_violated".to_owned());
+    assert!(is_valid_reason_code(event.reason_code.as_deref().unwrap()));
     assert!(validate_event_body(&event).is_ok());
+    // Negative control: malformed reason_code must be rejected by validate_event_body.
+    event.reason_code = Some("INVALID_REASON".to_owned());
+    assert!(
+        validate_event_body(&event).is_err(),
+        "malformed reason_code must fail event body validation"
+    );
 }
 
 #[test]

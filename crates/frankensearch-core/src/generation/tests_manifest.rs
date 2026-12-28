@@ -291,6 +291,8 @@ fn single_commit_range() {
 fn require_valid_passes_for_valid_manifest() {
     let m = valid_manifest();
     let r = validate_manifest(&m);
+    assert!(r.is_valid(), "valid manifest must report is_valid() == true");
+    assert!(r.errors().is_empty(), "valid manifest must have zero validation errors, got: {:?}", r.errors());
     assert!(require_valid(&r).is_ok());
 }
 
