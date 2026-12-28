@@ -583,7 +583,6 @@ const fn bounded_probability(value: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tracing_test::traced_test;
 
     // ─── Sigmoid ─────────────────────────────────────────────────────
 
@@ -1096,13 +1095,56 @@ mod tests {
     }
 
     #[test]
-    #[traced_test]
     fn calibrate_scores_with_labels_emits_scores_calibrated_log() {
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing::{Event, Id, Metadata, Subscriber};
+        use tracing::span::{Attributes, Record};
+
+        #[derive(Default)]
+        struct CaptureVisitor(Vec<String>);
+        impl Visit for CaptureVisitor {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.push(format!("{}={:?}", field.name(), value));
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.push(format!("{}={}", field.name(), value));
+            }
+        }
+
+        struct ScopedCapture(Arc<Mutex<Vec<String>>>);
+        impl Subscriber for ScopedCapture {
+            fn enabled(&self, _metadata: &Metadata<'_>) -> bool { true }
+            fn new_span(&self, _span: &Attributes<'_>) -> Id { Id::from_u64(1) }
+            fn record(&self, _span: &Id, _values: &Record<'_>) {}
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut v = CaptureVisitor::default();
+                event.record(&mut v);
+                if let Ok(mut guard) = self.0.lock() {
+                    guard.push(v.0.join(" "));
+                }
+            }
+            fn enter(&self, _span: &Id) {}
+            fn exit(&self, _span: &Id) {}
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = ScopedCapture(Arc::clone(&captured));
         let raw = vec![0.1, 0.9];
         let labels = vec![0.0, 1.0];
-        let _ = calibrate_scores_with_labels(&Identity, &raw, &labels, 5);
+        let _summary = tracing::subscriber::with_default(subscriber, || {
+            calibrate_scores_with_labels(&Identity, &raw, &labels, 5)
+        });
 
-        assert!(logs_contain("scores calibrated"));
-        assert!(logs_contain("scores_calibrated"));
+        let joined = captured.lock().unwrap().join("\n");
+        assert!(
+            joined.contains("scores calibrated"),
+            "expected 'scores calibrated' in thread-scoped logs, got: {joined}"
+        );
+        assert!(
+            joined.contains("scores_calibrated"),
+            "expected 'scores_calibrated' in thread-scoped logs, got: {joined}"
+        );
     }
 }
