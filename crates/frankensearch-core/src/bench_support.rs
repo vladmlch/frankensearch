@@ -556,3 +556,70 @@ mod tests {
         assert!(clears_floor.decidable_against(&null));
     }
 }
+
+// N93-A10-001-BENCH-SUPPORT-TESTS
+#[cfg(test)]
+mod n93_a10_001_tests {
+    use super::*;
+
+    fn valid_null() -> PairedRatio {
+        PairedRatio {
+            median: 1.0,
+            median_ci95_low: 0.99,
+            median_ci95_high: 1.01,
+            p5: 0.8,
+            p95: 1.2,
+            rounds: 10,
+        }
+    }
+
+    #[test]
+    fn n93_a10_001_is_admissible_null_rejects_low_rounds_and_non_finite_median() {
+        let base = valid_null();
+        assert!(base.is_admissible_null());
+
+        let too_few_rounds = PairedRatio { rounds: 9, ..base };
+        assert!(!too_few_rounds.is_admissible_null());
+
+        let nan_median = PairedRatio { median: f64::NAN, ..base };
+        assert!(!nan_median.is_admissible_null());
+
+        let inf_median = PairedRatio { median: f64::INFINITY, ..base };
+        assert!(!inf_median.is_admissible_null());
+    }
+
+    #[test]
+    fn n93_a10_001_is_admissible_null_rejects_non_finite_ci_bounds() {
+        let base = valid_null();
+
+        assert!(!PairedRatio { median_ci95_low: f64::NAN, ..base }.is_admissible_null());
+        assert!(!PairedRatio { median_ci95_low: f64::NEG_INFINITY, ..base }.is_admissible_null());
+        assert!(!PairedRatio { median_ci95_high: f64::NAN, ..base }.is_admissible_null());
+        assert!(!PairedRatio { median_ci95_high: f64::INFINITY, ..base }.is_admissible_null());
+    }
+
+    #[test]
+    fn n93_a10_001_is_admissible_null_rejects_inverted_ci_and_excess_drift() {
+        let base = valid_null();
+
+        let inverted_ci = PairedRatio {
+            median_ci95_low: 1.02,
+            median_ci95_high: 1.01,
+            ..base
+        };
+        assert!(!inverted_ci.is_admissible_null());
+
+        let equal_ci = PairedRatio {
+            median_ci95_low: 1.0,
+            median_ci95_high: 1.0,
+            ..base
+        };
+        assert!(equal_ci.is_admissible_null());
+
+        let drifted = PairedRatio {
+            median: 1.0 + NULL_MEDIAN_TOLERANCE + 0.001,
+            ..base
+        };
+        assert!(!drifted.is_admissible_null());
+    }
+}
