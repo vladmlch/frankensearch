@@ -1333,3 +1333,64 @@ fn lower_query_with_mode<'a>(
         .pop()
         .ok_or_else(|| invalid_state("query lowering produced no root scorer"))
 }
+
+// N93-A04-009: query_trace_shape_tests
+#[cfg(test)]
+mod n93_a04_009_query_trace_shape_tests {
+    use super::*;
+    use crate::BooleanClause;
+
+    #[test]
+    fn n93_a04_009_query_trace_shape_empty_and_all() {
+        let empty_shape = QueryTraceShape::from_query(&Query::empty());
+        assert_eq!(empty_shape.root_kind, "empty");
+        assert_eq!(empty_shape.nodes, 1);
+        assert_eq!(empty_shape.depth, 1);
+
+        let all_shape = QueryTraceShape::from_query(&Query::all());
+        assert_eq!(all_shape.root_kind, "all");
+        assert_eq!(all_shape.nodes, 1);
+        assert_eq!(all_shape.depth, 1);
+        assert_ne!(empty_shape.topology_hash, all_shape.topology_hash);
+    }
+
+    #[test]
+    fn n93_a04_009_boolean_child_increments_depth() {
+        // Kills N93-BH-FS-072 (query_lowering.rs:558 depth.saturating_add(1) -> saturating_sub(1)).
+        let query = Query::boolean(
+            vec![BooleanClause::new(Occur::Must, Query::all())],
+            Some(BooleanOperator::And),
+        );
+        let shape = QueryTraceShape::from_query(&query);
+        assert_eq!(shape.root_kind, "boolean");
+        assert_eq!(shape.nodes, 2);
+        assert_eq!(shape.depth, 2, "Boolean child must increment depth from 1 to 2");
+        assert_eq!(shape.booleans, 1);
+        assert_eq!(shape.topology_hash, query_topology_hash(&query));
+    }
+
+    #[test]
+    fn n93_a04_009_nested_boolean_and_boost_depth() {
+        let inner = Query::boolean(
+            vec![BooleanClause::new(Occur::Should, Query::all())],
+            None,
+        );
+        let outer = Query::boolean(
+            vec![BooleanClause::new(Occur::Must, inner)],
+            Some(BooleanOperator::And),
+        );
+        let boosted = Query::boost(outer.clone(), 2.0);
+
+        let outer_shape = QueryTraceShape::from_query(&outer);
+        assert_eq!(outer_shape.nodes, 3);
+        assert_eq!(outer_shape.depth, 3);
+        assert_eq!(outer_shape.booleans, 2);
+
+        let boosted_shape = QueryTraceShape::from_query(&boosted);
+        assert_eq!(boosted_shape.root_kind, "boost");
+        assert_eq!(boosted_shape.nodes, 4);
+        assert_eq!(boosted_shape.depth, 4);
+        assert_eq!(boosted_shape.booleans, 2);
+        assert_eq!(boosted_shape.boosts, 1);
+    }
+}
