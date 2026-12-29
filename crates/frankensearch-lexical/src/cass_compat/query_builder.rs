@@ -861,3 +861,55 @@ pub(super) fn cass_try_build_tantivy_query_from_tokens(
         _ => Box::new(BooleanQuery::new(clauses)),
     })
 }
+
+
+#[cfg(test)]
+mod n93_a04_012_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_ascii_cjk_true_when_both_present() {
+        assert!(cass_has_mixed_ascii_cjk("東京abc大阪"));
+        assert!(cass_has_mixed_ascii_cjk("a東京"));
+        assert!(cass_has_mixed_ascii_cjk("東京9"));
+    }
+
+    #[test]
+    fn mixed_ascii_cjk_false_for_ascii_only_kills_bool_and_or() {
+        assert!(!cass_has_mixed_ascii_cjk("hello"));
+        assert!(!cass_has_mixed_ascii_cjk("12345"));
+        assert!(!cass_has_mixed_ascii_cjk("foo_bar"));
+    }
+
+    #[test]
+    fn mixed_ascii_cjk_false_for_cjk_only_or_punctuation_kills_bool_and_or() {
+        assert!(!cass_has_mixed_ascii_cjk("東京"));
+        assert!(!cass_has_mixed_ascii_cjk("大阪"));
+        assert!(!cass_has_mixed_ascii_cjk(""));
+        assert!(!cass_has_mixed_ascii_cjk("---"));
+    }
+
+    #[test]
+    fn ascii_operand_admitted_accepts_exact_length_256_kills_rel_le_lt() {
+        let exact_256 = "a".repeat(256);
+        assert_eq!(exact_256.len(), 256);
+        assert!(cass_ascii_operand_admitted(&exact_256));
+        assert!(cass_ascii_operand_admitted("a"));
+        assert!(cass_ascii_operand_admitted("0"));
+    }
+
+    #[test]
+    fn ascii_operand_admitted_rejects_length_257() {
+        let over_256 = "a".repeat(257);
+        assert_eq!(over_256.len(), 257);
+        assert!(!cass_ascii_operand_admitted(&over_256));
+    }
+
+    #[test]
+    fn ascii_operand_admitted_rejects_empty_non_alnum_and_non_ascii() {
+        assert!(!cass_ascii_operand_admitted(""));
+        assert!(!cass_ascii_operand_admitted(&"-".repeat(256)));
+        assert!(!cass_ascii_operand_admitted("é"));
+        assert!(!cass_ascii_operand_admitted("東京"));
+    }
+}
