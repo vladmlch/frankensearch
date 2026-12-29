@@ -372,3 +372,50 @@ fn quantization_format_serialize() {
         assert_eq!(fmt, &back);
     }
 }
+
+#[test]
+fn n93_bh_fs_003_vector_total_accumulates_with_saturating_add() {
+    // 1) Single-tier exact match: 100 == total_documents (100).
+    let mut m = valid_manifest();
+    m.total_documents = 100;
+    m.vector_artifacts = vec![sample_vector_artifact("v1.fsvi", 100)];
+    refresh_manifest_hash(&mut m);
+    let r = validate_manifest(&m);
+    assert!(
+        !r.findings.iter().any(|f| f.check == "vector_count_consistency"),
+        "unexpected vector_count_consistency warning for 100 == 100: {:?}",
+        r.findings
+    );
+
+    // 2) Two-tier exact match across two artifacts: 60 + 140 == 2 * 100.
+    m.vector_artifacts = vec![
+        sample_vector_artifact("v1.fsvi", 60),
+        sample_vector_artifact("v2.fsvi", 140),
+    ];
+    refresh_manifest_hash(&mut m);
+    let r2 = validate_manifest(&m);
+    assert!(
+        !r2.findings.iter().any(|f| f.check == "vector_count_consistency"),
+        "unexpected vector_count_consistency warning for 60+140 == 200: {:?}",
+        r2.findings
+    );
+
+    // 3) Multi-artifact mismatch: 60 + 70 == 130 != 100, 200.
+    // Mutant saturating_sub collapses vector_total to 0 and emits "vector count (0)".
+    m.vector_artifacts = vec![
+        sample_vector_artifact("v1.fsvi", 60),
+        sample_vector_artifact("v2.fsvi", 70),
+    ];
+    refresh_manifest_hash(&mut m);
+    let r3 = validate_manifest(&m);
+    let w = r3
+        .findings
+        .iter()
+        .find(|f| f.check == "vector_count_consistency")
+        .expect("expected vector_count_consistency warning for 130 vs 100");
+    assert_eq!(w.severity, FindingSeverity::Warning);
+    assert_eq!(
+        w.message,
+        "vector count (130) doesn't match total_documents (100) or 2x (two-tier)"
+    );
+}
