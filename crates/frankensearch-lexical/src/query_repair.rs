@@ -621,3 +621,99 @@ mod wave_n93_lexical_batch3_oracles {
         assert!(matches!(r_quoted, Cow::Borrowed(_)));
     }
 }
+
+// N93-A04-010-QUERY-REPAIR-TESTS
+#[cfg(test)]
+mod n93_a04_010_tests {
+    use super::*;
+
+    #[test]
+    fn n93_a04_010_repair_and_not_preceded_by_whitespace_or_open_paren() {
+        let r_ws = repair_and_not("alpha AND NOT beta");
+        assert!(
+            matches!(r_ws, Cow::Owned(_)),
+            "AND NOT preceded by whitespace must be rewritten, got {r_ws:?}"
+        );
+        assert!(
+            !r_ws.contains("AND") && r_ws.contains("NOT"),
+            "unexpected rewrite after whitespace: {r_ws:?}"
+        );
+
+        let r_paren = repair_and_not("(AND NOT beta)");
+        assert!(
+            matches!(r_paren, Cow::Owned(_)),
+            "AND NOT preceded by '(' must be rewritten, got {r_paren:?}"
+        );
+        assert!(
+            !r_paren.contains("AND") && r_paren.contains("NOT"),
+            "unexpected rewrite after '(': {r_paren:?}"
+        );
+    }
+
+    #[test]
+    fn n93_a04_010_repair_boosted_group_negation_ignores_bare_caret_without_digits() {
+        let r_eof = repair_boosted_group_negation("(alpha -beta)^");
+        assert_eq!(r_eof.as_ref(), "(alpha -beta)^");
+        assert!(
+            matches!(r_eof, Cow::Borrowed(_)),
+            "bare caret at EOF must not be dropped"
+        );
+
+        let r_alpha = repair_boosted_group_negation("(alpha -beta)^foo");
+        assert_eq!(r_alpha.as_ref(), "(alpha -beta)^foo");
+        assert!(
+            matches!(r_alpha, Cow::Borrowed(_)),
+            "caret without digits must not be dropped"
+        );
+    }
+
+    #[test]
+    fn n93_a04_010_repair_boosted_group_negation_not_paren_boundary() {
+        let r_paren = repair_boosted_group_negation("(alpha NOT(beta))^2");
+        assert_eq!(r_paren.as_ref(), "(alpha NOT(beta))");
+        assert!(
+            matches!(r_paren, Cow::Owned(_)),
+            "NOT immediately before '(' must be recognized as a NOT token"
+        );
+
+        let r_word = repair_boosted_group_negation("(alpha NOTx beta)^2");
+        assert_eq!(r_word.as_ref(), "(alpha NOTx beta)^2");
+        assert!(
+            matches!(r_word, Cow::Borrowed(_)),
+            "NOTx must not be recognized as a standalone NOT token"
+        );
+    }
+
+    #[test]
+    fn n93_a04_010_is_level_token_checks_next_paren_and_non_delimiter() {
+        assert!(is_level_token("NOT(foo)", 0, "NOT"));
+        assert!(is_level_token("NOT foo", 0, "NOT"));
+        assert!(is_level_token("NOT", 0, "NOT"));
+        assert!(!is_level_token("NOTx foo", 0, "NOT"));
+        assert!(!is_level_token("xNOT foo", 1, "NOT"));
+    }
+
+    #[test]
+    fn n93_a04_010_parse_operand_body_rejects_unclosed_quote_and_empty_start() {
+        assert_eq!(parse_operand_body("\"abc", 0), None);
+        assert_eq!(parse_operand_body("", 0), None);
+        assert_eq!(parse_operand_body(")", 0), None);
+        assert_eq!(
+            parse_operand_body("alpha beta", 0),
+            Some(("alpha".to_string(), 5, false))
+        );
+    }
+
+    #[test]
+    fn n93_a04_010_rewrite_conjunction_level_rejects_trailing_operator_and_empty() {
+        assert_eq!(rewrite_conjunction_level(""), None);
+        assert_eq!(rewrite_conjunction_level("NOT alpha AND"), None);
+
+        let r_trailing = repair_negated_conjunction("alpha AND NOT beta AND");
+        assert_eq!(r_trailing.as_ref(), "alpha AND NOT beta AND");
+        assert!(
+            matches!(r_trailing, Cow::Borrowed(_)),
+            "trailing AND operator must prevent rewrite"
+        );
+    }
+}
