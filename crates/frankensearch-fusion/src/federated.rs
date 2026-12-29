@@ -850,3 +850,34 @@ mod overflow_ranking_tests {
         assert!((cancel.value() - 1.5).abs() < 1e-9);
     }
 }
+
+#[cfg(test)]
+mod n93_federated_tests {
+    use super::*;
+    use frankensearch_core::{ScoreSource, ScoredResult};
+    fn mk_shard(weight: f32) -> ShardResult {
+        ShardResult {
+            name: "s1".to_owned(),
+            weight,
+            hits: vec![ScoredResult {
+                doc_id: "d1".into(),
+                score: 1.0,
+                source: ScoreSource::Hybrid,
+                index: Some(0),
+                fast_score: Some(1.0),
+                quality_score: None,
+                lexical_score: None,
+                rerank_score: None,
+                explanation: None,
+                metadata: None,
+            }],
+        }
+    }
+    #[test]
+    fn n93_fuse_rrf_skips_non_finite_and_non_positive_shard_weights() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0_f32, -1.0_f32] {
+            assert!(fuse_rrf(&[mk_shard(bad)], 60.0).is_empty(), "bad weight {bad} must be skipped");
+        }
+        assert!(!fuse_rrf(&[mk_shard(1.0)], 60.0).is_empty());
+    }
+}

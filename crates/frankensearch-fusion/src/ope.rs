@@ -880,3 +880,36 @@ mod tests {
 
     // ─── bd-zm66 tests end ───
 }
+
+#[cfg(test)]
+mod n93_ope_tests {
+    use super::*;
+
+    #[test]
+    fn n93_sanitize_clipping_threshold_rejects_non_positive_and_non_finite() {
+        assert_eq!(sanitize_clipping_threshold(0.0), DEFAULT_CLIPPING_THRESHOLD);
+        assert_eq!(sanitize_clipping_threshold(-0.0), DEFAULT_CLIPPING_THRESHOLD);
+        assert_eq!(sanitize_clipping_threshold(-1.5), DEFAULT_CLIPPING_THRESHOLD);
+        assert_eq!(sanitize_clipping_threshold(f64::NAN), DEFAULT_CLIPPING_THRESHOLD);
+        assert_eq!(sanitize_clipping_threshold(f64::INFINITY), DEFAULT_CLIPPING_THRESHOLD);
+        assert_eq!(sanitize_clipping_threshold(f64::NEG_INFINITY), DEFAULT_CLIPPING_THRESHOLD);
+        assert!((sanitize_clipping_threshold(12.5) - 12.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn n93_sanitize_min_ess_allows_zero_and_rejects_negative_or_non_finite() {
+        assert_eq!(sanitize_min_effective_sample_size(0.0), 0.0);
+        assert_eq!(sanitize_min_effective_sample_size(-0.01), DEFAULT_MIN_EFFECTIVE_SAMPLE_SIZE);
+        assert_eq!(sanitize_min_effective_sample_size(f64::NAN), DEFAULT_MIN_EFFECTIVE_SAMPLE_SIZE);
+        assert_eq!(sanitize_min_effective_sample_size(f64::INFINITY), DEFAULT_MIN_EFFECTIVE_SAMPLE_SIZE);
+        assert!((sanitize_min_effective_sample_size(42.0) - 42.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn n93_effective_sample_size_exact_boundaries() {
+        assert_eq!(effective_sample_size(&[]), 0.0);
+        assert_eq!(effective_sample_size(&[0.0, 0.0]), 0.0);
+        assert!((effective_sample_size(&[1.0, 1.0, 1.0, 1.0]) - 4.0).abs() < 1e-12);
+        assert!((effective_sample_size(&[3.0, 1.0]) - 1.6).abs() < 1e-12);
+    }
+}

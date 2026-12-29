@@ -308,3 +308,22 @@ pub(super) fn admit_tier_embedder(
         }),
     }
 }
+
+
+#[cfg(test)]
+mod n93_admission_tests {
+    use super::*;
+    #[test]
+    fn n93_validate_query_response_identity_distinguishes_all_four_fields() {
+        let expected = EmbeddingIdentityBundleV1::explicit_test_model("n93-test", 4);
+        assert!(validate_query_response_identity(&expected, &expected, "fast").is_ok());
+        let mut s = expected.clone(); s.space.immutable_revision = "v2".to_owned();
+        match validate_query_response_identity(&s, &expected, "fast") { Err(SearchError::InvalidConfig { field, .. }) => assert_eq!(field, "query_embedding.fast.space_identity"), o => panic!("{o:?}") }
+        let mut p = expected.clone(); p.producer.backend = "other".to_owned();
+        match validate_query_response_identity(&p, &expected, "fast") { Err(SearchError::InvalidConfig { field, .. }) => assert_eq!(field, "search_activation.fast.producer_conformance"), o => panic!("{o:?}") }
+        let mut i = expected.clone(); i.input.chunking = "other".to_owned();
+        match validate_query_response_identity(&i, &expected, "fast") { Err(SearchError::InvalidConfig { field, .. }) => assert_eq!(field, "query_embedding.fast.input_identity"), o => panic!("{o:?}") }
+        let mut st = expected.clone(); st.storage.format = "v3".to_owned();
+        match validate_query_response_identity(&st, &expected, "fast") { Err(SearchError::InvalidConfig { field, .. }) => assert_eq!(field, "query_embedding.fast.storage"), o => panic!("{o:?}") }
+    }
+}

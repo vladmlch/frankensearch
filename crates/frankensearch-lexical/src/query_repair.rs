@@ -542,3 +542,82 @@ fn render_operand(operand: &LevelOperand) -> String {
         operand.text.clone()
     }
 }
+
+#[cfg(test)]
+mod wave_n93_lexical_batch3_oracles {
+    use std::borrow::Cow;
+
+    use super::{
+        repair_and_not, repair_boosted_group_negation, repair_negated_conjunction,
+    };
+
+    #[test]
+    fn repair_and_not_respects_token_boundaries_and_quotes() {
+        let r = repair_and_not("alpha AND NOT beta");
+        assert_eq!(r.as_ref(), "alpha NOT beta");
+        assert!(matches!(r, Cow::Owned(_)));
+
+        let r_paren = repair_and_not("alpha AND NOT(beta)");
+        assert_eq!(r_paren.as_ref(), "alpha NOT(beta)");
+
+        let r_eof = repair_and_not("alpha AND NOT");
+        assert_eq!(r_eof.as_ref(), "alpha AND NOT");
+        assert!(matches!(r_eof, Cow::Borrowed(_)));
+
+        let r_embedded = repair_and_not("alphaAND NOT beta");
+        assert_eq!(r_embedded.as_ref(), "alphaAND NOT beta");
+        assert!(matches!(r_embedded, Cow::Borrowed(_)));
+
+        let r_quoted = repair_and_not(r#""alpha AND NOT beta""#);
+        assert_eq!(r_quoted.as_ref(), r#""alpha AND NOT beta""#);
+        assert!(matches!(r_quoted, Cow::Borrowed(_)));
+
+        let r_lower = repair_and_not("alpha and not beta");
+        assert_eq!(r_lower.as_ref(), "alpha and not beta");
+        assert!(matches!(r_lower, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn repair_boosted_group_negation_checks_prefix_minus_and_not() {
+        let r_minus = repair_boosted_group_negation("(alpha -beta)^2");
+        assert_eq!(r_minus.as_ref(), "(alpha -beta)");
+        assert!(matches!(r_minus, Cow::Owned(_)));
+
+        let r_hyphen = repair_boosted_group_negation("(alpha-beta)^2");
+        assert_eq!(r_hyphen.as_ref(), "(alpha-beta)^2");
+        assert!(matches!(r_hyphen, Cow::Borrowed(_)));
+
+        let r_bare_dash = repair_boosted_group_negation("(alpha - beta)^2");
+        assert_eq!(r_bare_dash.as_ref(), "(alpha - beta)^2");
+        assert!(matches!(r_bare_dash, Cow::Borrowed(_)));
+
+        let r_not = repair_boosted_group_negation("(alpha NOT beta)^2.5");
+        assert_eq!(r_not.as_ref(), "(alpha NOT beta)");
+        assert!(matches!(r_not, Cow::Owned(_)));
+
+        let r_quoted = repair_boosted_group_negation(r#"(alpha "-beta")^3"#);
+        assert_eq!(r_quoted.as_ref(), r#"(alpha "-beta")^3"#);
+        assert!(matches!(r_quoted, Cow::Borrowed(_)));
+
+        let r_pos = repair_boosted_group_negation("(alpha beta)^2");
+        assert_eq!(r_pos.as_ref(), "(alpha beta)^2");
+        assert!(matches!(r_pos, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn repair_negated_conjunction_normalizes_only_negated_and_chains() {
+        let r_whole = repair_negated_conjunction("(alpha AND NOT beta)^2");
+        assert_eq!(r_whole.as_ref(), "(+alpha -beta)^2");
+
+        let r_mixed = repair_negated_conjunction("alpha NOT beta AND gamma");
+        assert_eq!(r_mixed.as_ref(), "alpha (-beta +gamma)");
+
+        let r_pos = repair_negated_conjunction("alpha AND beta");
+        assert_eq!(r_pos.as_ref(), "alpha AND beta");
+        assert!(matches!(r_pos, Cow::Borrowed(_)));
+
+        let r_quoted = repair_negated_conjunction(r#""alpha AND NOT beta""#);
+        assert_eq!(r_quoted.as_ref(), r#""alpha AND NOT beta""#);
+        assert!(matches!(r_quoted, Cow::Borrowed(_)));
+    }
+}

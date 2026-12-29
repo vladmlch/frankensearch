@@ -1388,3 +1388,31 @@ mod tests {
 
     // ─── bd-f3la tests end ───
 }
+
+#[cfg(test)]
+mod n93_phase_gate_tests {
+    use super::*;
+
+    #[test]
+    fn n93_sanitize_alpha_enforces_open_unit_interval() {
+        assert!((sanitize_alpha(0.0) - 0.05).abs() < 1e-12);
+        assert!((sanitize_alpha(-0.0) - 0.05).abs() < 1e-12);
+        assert!((sanitize_alpha(-0.1) - 0.05).abs() < 1e-12);
+        assert!((sanitize_alpha(1.0) - 0.05).abs() < 1e-12);
+        assert!((sanitize_alpha(1.5) - 0.05).abs() < 1e-12);
+        assert!((sanitize_alpha(f64::NAN) - 0.05).abs() < 1e-12);
+        assert!((sanitize_alpha(f64::INFINITY) - 0.05).abs() < 1e-12);
+        assert!((sanitize_alpha(f64::NEG_INFINITY) - 0.05).abs() < 1e-12);
+        assert!((sanitize_alpha(0.01) - 0.01).abs() < 1e-12);
+        assert!((sanitize_alpha(0.99) - 0.99).abs() < 1e-12);
+    }
+
+    #[test]
+    fn n93_sanitize_min_delta_allows_zero_and_rejects_negative_or_non_finite() {
+        assert_eq!(sanitize_min_delta(0.0), 0.0);
+        assert_eq!(sanitize_min_delta(-0.001), 0.0);
+        assert_eq!(sanitize_min_delta(f64::NAN), 0.0);
+        assert_eq!(sanitize_min_delta(f64::INFINITY), 0.0);
+        assert!((sanitize_min_delta(0.25) - 0.25).abs() < 1e-12);
+    }
+}
