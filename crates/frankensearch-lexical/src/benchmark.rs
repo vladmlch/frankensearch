@@ -561,3 +561,83 @@ impl Drop for BenchmarkTantivyDirectorySyncArm {
         );
     }
 }
+
+
+#[cfg(test)]
+mod n93_a10_004_tests {
+    use super::*;
+    use tantivy::schema::{IndexRecordOption, Schema, TextFieldIndexing, TextOptions};
+
+    fn index_with_positions(with_positions: bool) -> Index {
+        let mut builder = Schema::builder();
+        let record_option = if with_positions {
+            IndexRecordOption::WithFreqsAndPositions
+        } else {
+            IndexRecordOption::Basic
+        };
+        let options = TextOptions::default().set_indexing_options(
+            TextFieldIndexing::default()
+                .set_tokenizer("default")
+                .set_index_option(record_option),
+        );
+        builder.add_text_field("content", options);
+        Index::create_in_ram(builder.build())
+    }
+
+    #[test]
+    fn reject_positions_disagreement_matches_live_schema_kills_eq_to_ne() {
+        let with_pos = index_with_positions(true);
+        assert!(reject_positions_disagreement(&with_pos, true).is_ok());
+        assert!(reject_positions_disagreement(&with_pos, false).is_err());
+
+        let without_pos = index_with_positions(false);
+        assert!(reject_positions_disagreement(&without_pos, false).is_ok());
+        assert!(reject_positions_disagreement(&without_pos, true).is_err());
+    }
+
+    #[test]
+    fn observe_successful_sync_noop_when_idle_kills_bool_or_and() {
+        let state = BenchmarkDirectorySyncState::new();
+        assert_eq!(state.session.load(Ordering::Acquire), 0);
+
+        state.observe_successful_sync();
+        assert_eq!(
+            state.session.load(Ordering::Acquire),
+            0,
+            "idle state (0) must remain 0, not transition to AMBIGUOUS"
+        );
+    }
+
+    #[test]
+    fn observe_successful_sync_remains_ambiguous_kills_bool_or_and() {
+        let state = BenchmarkDirectorySyncState::new();
+        state
+            .session
+            .store(BENCHMARK_DIRECTORY_SYNC_AMBIGUOUS, Ordering::Release);
+
+        state.observe_successful_sync();
+        assert_eq!(
+            state.session.load(Ordering::Acquire),
+            BENCHMARK_DIRECTORY_SYNC_AMBIGUOUS
+        );
+    }
+
+    #[test]
+    fn observe_successful_sync_disarms_once_then_marks_ambiguous_kills_ne_to_eq() {
+        let state = BenchmarkDirectorySyncState::new();
+        let _ = state.arm().expect("arm should succeed");
+        let armed = state.session.load(Ordering::Acquire);
+        assert_ne!(armed & BENCHMARK_DIRECTORY_SYNC_ARMED, 0);
+
+        state.observe_successful_sync();
+        let after_first = state.session.load(Ordering::Acquire);
+        assert_eq!(after_first, armed & !BENCHMARK_DIRECTORY_SYNC_ARMED);
+        assert_ne!(after_first, BENCHMARK_DIRECTORY_SYNC_AMBIGUOUS);
+
+        state.observe_successful_sync();
+        assert_eq!(
+            state.session.load(Ordering::Acquire),
+            BENCHMARK_DIRECTORY_SYNC_AMBIGUOUS
+        );
+    }
+}
