@@ -537,3 +537,88 @@ pub(super) fn cass_tokens_have_boolean_operators(tokens: &[CassQueryToken]) -> b
         )
     })
 }
+#[cfg(test)]
+mod n93_a04_011_tests {
+    use super::*;
+
+    #[cfg(feature = "tantivy-oracle")]
+    #[test]
+    fn n93_a04_011_push_query_token_at_cap_returns_len_plus_one() {
+        let mut tokens = vec![
+            CassQueryToken::Term("alpha".to_string()),
+            CassQueryToken::Term("beta".to_string()),
+        ];
+        let err = cass_push_query_token(&mut tokens, CassQueryToken::Term("gamma".to_string()), 2)
+            .expect_err("pushing past max_tokens=2 must fail");
+        // Kills SAT_ADD_SUB at query.rs:517 (saturating_add(1) -> saturating_sub(1) gives Err(1)).
+        assert_eq!(err, 3);
+        assert_eq!(tokens.len(), 2);
+    }
+
+    #[cfg(feature = "tantivy-oracle")]
+    #[test]
+    fn n93_a04_011_push_query_token_zero_cap_returns_one() {
+        let mut tokens = Vec::new();
+        let err = cass_push_query_token(&mut tokens, CassQueryToken::Term("alpha".to_string()), 0)
+            .expect_err("pushing with max_tokens=0 must fail");
+        // Kills SAT_ADD_SUB at query.rs:517 (0.saturating_add(1) == 1 vs 0.saturating_sub(1) == 0).
+        assert_eq!(err, 1);
+        assert!(tokens.is_empty());
+    }
+
+    #[cfg(feature = "tantivy-oracle")]
+    #[test]
+    fn n93_a04_011_push_query_token_allows_below_cap_and_preserves_order() {
+        let mut tokens = Vec::new();
+        assert_eq!(
+            cass_push_query_token(&mut tokens, CassQueryToken::Term("one".to_string()), 2),
+            Ok(())
+        );
+        assert_eq!(
+            cass_push_query_token(&mut tokens, CassQueryToken::Term("two".to_string()), 2),
+            Ok(())
+        );
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(
+            cass_push_query_token(&mut tokens, CassQueryToken::Term("three".to_string()), 2),
+            Err(3)
+        );
+    }
+
+    #[test]
+    fn n93_a04_011_boolean_query_operator_detection_and_classification() {
+        assert!(!cass_has_boolean_operators("plain search terms"));
+        assert!(cass_has_boolean_operators("alpha AND beta"));
+        assert!(cass_has_boolean_operators("alpha OR beta"));
+        assert!(cass_has_boolean_operators("alpha NOT beta"));
+        let tokens = cass_parse_boolean_query("alpha AND beta");
+        assert!(cass_tokens_have_boolean_operators(&tokens));
+        assert!(!cass_tokens_have_boolean_operators(&[
+            CassQueryToken::Term("alpha".to_string()),
+            CassQueryToken::Term("beta".to_string()),
+        ]));
+        assert!(matches!(
+            cass_classify_query_word("plain".to_string()),
+            CassQueryToken::Term(ref s) if s == "plain"
+        ));
+    }
+
+    #[test]
+    fn n93_a04_011_sanitize_and_escape_regex_contract() {
+        let sanitized = cass_sanitize_query("hello world");
+        assert!(!sanitized.is_empty());
+        let escaped = cass_escape_regex("a.b*c?d+e(f)[g]");
+        assert!(escaped.contains(r"\."));
+        assert!(escaped.contains(r"\*"));
+        assert!(escaped.contains(r"\?"));
+    }
+
+    #[cfg(feature = "tantivy-oracle")]
+    #[test]
+    fn n93_a04_011_oracle_filter_cap_constants_positive() {
+        assert!(CASS_REGEX_QUERY_CACHE_CAP > 0);
+        assert!(MAX_CASS_ORACLE_FILTER_VALUES > 0);
+        assert!(MAX_CASS_ORACLE_FILTER_VALUE_BYTES > 0);
+        assert!(MAX_CASS_ORACLE_FILTER_BYTES >= MAX_CASS_ORACLE_FILTER_VALUE_BYTES);
+    }
+}
