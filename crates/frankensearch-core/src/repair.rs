@@ -1612,3 +1612,74 @@ mod tests {
 
     // ─── bd-mxcb tests end ───
 }
+
+#[cfg(test)]
+mod n93_a10_007_tests {
+    use super::*;
+
+    /// Kills line 504 REL_GE_GT (`>=` mutated to `>`):
+    /// at exact boundary `elapsed == cooldown_after_suspension_ms`,
+    /// `try_recover` MUST transition `Suspended -> Healthy` and return `true`.
+    #[test]
+    fn try_recover_at_exact_cooldown_boundary_recovers() {
+        let orch = RepairOrchestrator::default();
+        let entered_at = 1_000_u64;
+        let cooldown = orch.policy.cooldown_after_suspension_ms;
+
+        orch.suspend("boundary test".into(), entered_at);
+        assert!(orch.state().is_suspended());
+
+        assert!(
+            orch.try_recover(entered_at.saturating_add(cooldown)),
+            "expected recovery when elapsed == cooldown_after_suspension_ms ({cooldown})"
+        );
+        assert!(matches!(orch.state(), ServiceState::Healthy));
+    }
+
+    #[test]
+    fn try_recover_one_ms_before_cooldown_stays_suspended() {
+        let orch = RepairOrchestrator::default();
+        let entered_at = 1_000_u64;
+        let cooldown = orch.policy.cooldown_after_suspension_ms;
+        if cooldown == 0 {
+            return;
+        }
+
+        orch.suspend("pre-boundary test".into(), entered_at);
+        assert!(orch.state().is_suspended());
+
+        assert!(
+            !orch.try_recover(entered_at.saturating_add(cooldown - 1)),
+            "must remain suspended one ms before cooldown"
+        );
+        assert!(orch.state().is_suspended());
+    }
+
+    #[test]
+    fn try_recover_after_cooldown_and_reset_restore_healthy() {
+        let orch = RepairOrchestrator::default();
+        let entered_at = 5_000_u64;
+        let cooldown = orch.policy.cooldown_after_suspension_ms;
+
+        orch.suspend("post-boundary test".into(), entered_at);
+        assert!(orch.try_recover(entered_at.saturating_add(cooldown).saturating_add(50)));
+        assert!(matches!(orch.state(), ServiceState::Healthy));
+
+        orch.suspend("reset test".into(), entered_at);
+        assert!(orch.state().is_suspended());
+        orch.reset();
+        assert!(matches!(orch.state(), ServiceState::Healthy));
+    }
+
+    #[test]
+    fn reevaluate_state_with_zero_unrepaired_does_not_suspend() {
+        let orch = RepairOrchestrator::default();
+        assert_eq!(orch.unrepaired_artifact_count(), 0);
+        orch.reevaluate_state(10_000);
+        assert!(
+            !orch.state().is_suspended(),
+            "zero unrepaired artifacts must not trigger suspension"
+        );
+        assert!(matches!(orch.state(), ServiceState::Healthy));
+    }
+}
