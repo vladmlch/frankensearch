@@ -714,15 +714,66 @@ fn identified_query_response_refusals_cannot_score_or_hide_behind_lexical_result
                             assert_eq!(metrics.quality_search_ms.to_bits(), 0.0_f64.to_bits());
                             refusal.expect("quality response refusal")
                         };
-                        assert!(
-                            matches!(
-                                error,
-                                SearchError::InvalidConfig { .. }
-                                    | SearchError::DimensionMismatch { .. }
-                                    | SearchError::UnverifiableRemoteSpace { .. }
-                            ),
-                            "{layout}/{tier}/{fault}: {error}"
-                        );
+                        if cached {
+                            match fault {
+                                "space" | "producer" | "input" | "storage" | "malformed" => assert!(
+                                    matches!(&error, SearchError::UnverifiableRemoteSpace { .. }),
+                                    "{layout}/{tier}/{fault} (cached): {error}"
+                                ),
+                                "short" | "long" | "nan" | "infinity" => assert!(
+                                    matches!(
+                                        &error,
+                                        SearchError::InvalidConfig { field, .. }
+                                            if field == "embedding.cache.bound_response"
+                                    ),
+                                    "{layout}/{tier}/{fault} (cached): {error}"
+                                ),
+                                _ => unreachable!(),
+                            }
+                        } else {
+                            match fault {
+                                "space" | "input" | "malformed" => assert!(
+                                    matches!(
+                                        &error,
+                                        SearchError::InvalidConfig { field, value, .. }
+                                            if field == &format!("query_embedding.{tier}.space_identity")
+                                                && value == "bound_response"
+                                    ),
+                                    "{layout}/{tier}/{fault}: {error}"
+                                ),
+                                "producer" => assert!(
+                                    matches!(
+                                        &error,
+                                        SearchError::InvalidConfig { field, value, .. }
+                                            if field == &format!("search_activation.{tier}.producer_conformance")
+                                                && value == "bound_response"
+                                    ),
+                                    "{layout}/{tier}/{fault}: {error}"
+                                ),
+                                "storage" => assert!(
+                                    matches!(
+                                        &error,
+                                        SearchError::InvalidConfig { field, value, .. }
+                                            if field == &format!("query_embedding.{tier}.storage")
+                                                && value == "bound_response"
+                                    ),
+                                    "{layout}/{tier}/{fault}: {error}"
+                                ),
+                                "short" | "long" => assert!(
+                                    matches!(
+                                        &error,
+                                        SearchError::InvalidConfig { field, .. }
+                                            if field == "identity_bound_embedding.values"
+                                    ),
+                                    "{layout}/{tier}/{fault}: {error}"
+                                ),
+                                "nan" | "infinity" => assert!(
+                                    matches!(error, SearchError::InvalidConfig { .. }),
+                                    "{layout}/{tier}/{fault}: {error}"
+                                ),
+                                _ => unreachable!(),
+                            }
+                        }
                         assert_eq!(refused.bound_embeds.load(Ordering::Relaxed), 1);
                         assert_eq!(refused.embed_count(), 1 + u64::from(cached));
                     }

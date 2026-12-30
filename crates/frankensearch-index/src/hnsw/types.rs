@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 use frankensearch_core::SearchResult;
 use frankensearch_core::config::ZeroSignalReason;
 use frankensearch_core::generation::ArtifactGenerationIdentityV1;
-use hnsw_rs::prelude::{DistDot, Hnsw};
+use hnsw_rs::prelude::{DistDot, Hnsw, HnswIo};
 #[cfg(test)]
 use hnsw_rs::prelude::{Neighbour, PointId};
 use serde::{Deserialize, Serialize};
@@ -320,6 +320,68 @@ pub(super) struct HnswTopologyPoint {
     pub(super) neighborhoods: Vec<Vec<Neighbour>>,
 }
 
+/// Owns a heap-allocated [`HnswIo`] backing an mmap-loaded `Hnsw<'static, ..>`.
+///
+/// Stored strictly *after* `hnsw` in [`HnswIndex`] so Rust's declaration-order
+/// field drop always destroys `hnsw` before reclaiming `HnswIo` and unmapping
+/// the `.hnsw.data` sidecar.
+pub(super) struct OwnedHnswIo {
+    ptr: *mut HnswIo,
+}
+
+// SAFETY: `OwnedHnswIo` holds unique ownership of the `Box<HnswIo>` allocation.
+// No `&mut HnswIo` reference escapes after `load_hnsw` finishes; only `Drop`
+// reclaims the allocation after `hnsw` has already been dropped.
+#[allow(unsafe_code)]
+unsafe impl Send for OwnedHnswIo {}
+// SAFETY: `OwnedHnswIo` exposes no interior mutability or shared `&HnswIo`
+// access after construction; it is solely a drop guard owned by `HnswIndex`.
+#[allow(unsafe_code)]
+unsafe impl Sync for OwnedHnswIo {}
+
+impl OwnedHnswIo {
+    #[allow(unsafe_code)]
+    pub(super) fn new(io: HnswIo) -> Self {
+        Self {
+            ptr: Box::into_raw(Box::new(io)),
+        }
+    }
+
+    /// Empty owner for in-memory `HnswIndex` builds not backed by an `HnswIo`.
+    pub(super) const fn none() -> Self {
+        Self {
+            ptr: std::ptr::null_mut(),
+        }
+    }
+
+    /// Borrows the underlying [`HnswIo`] as `'static` for `HnswIo::load_hnsw`.
+    ///
+    /// # Safety
+    /// Any `Hnsw<'static, ..>` returned by `load_hnsw` must be dropped strictly
+    /// before this `OwnedHnswIo` is dropped (guaranteed on error exits by LIFO
+    /// local drop order and on success by field drop order in [`HnswIndex`]).
+    #[allow(unsafe_code)]
+    pub(super) unsafe fn as_static_mut(&mut self) -> &'static mut HnswIo {
+        // SAFETY: `self.ptr` came from `Box::into_raw` and is only dropped in `Drop`.
+        unsafe { &mut *self.ptr }
+    }
+}
+
+impl Drop for OwnedHnswIo {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` came from `Box::into_raw(Box::new(io))` and is
+            // reclaimed exactly once here. In `HnswIndex`, `hnsw` is declared
+            // before `_native_io`, so `hnsw` has already been dropped.
+            #[allow(unsafe_code)]
+            unsafe {
+                drop(Box::from_raw(self.ptr));
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
 /// HNSW ANN index with a durable mapping from graph origins to `VectorIndex` rows.
 pub struct HnswIndex {
     pub(super) hnsw: Hnsw<'static, f32, DistDot>,
@@ -346,6 +408,9 @@ pub struct HnswIndex {
     /// warning here yields the required once-per-generation bound; repeat
     /// underfills log at debug (bd-tqhc no-warn-storm policy).
     pub(super) underfill_warned: AtomicBool,
+    /// Drop-ordered owner of the `HnswIo` reloader backing mmap-loaded `hnsw`.
+    /// Must remain declared strictly *after* `hnsw`.
+    pub(super) _native_io: OwnedHnswIo,
 }
 
 impl std::fmt::Debug for HnswIndex {

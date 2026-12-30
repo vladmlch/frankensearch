@@ -786,9 +786,29 @@ pub fn pack_f16_slab_to_4bit_generic(vectors_f16: &[f16], dim: usize) -> Vec<u8>
     slab
 }
 
+/// Largest finite value representable in IEEE-754 binary16 (`half::f16::MAX`).
+pub(crate) const F16_MAX_FINITE_F32: f32 = 65_504.0;
+
+/// Clamp finite `f32` values into `[-65504.0, 65504.0]` prior to `f16`
+/// conversion so large finite embedding components saturate to `±f16::MAX`
+/// instead of overflowing to `±f16::INFINITY` (which can yield `Inf * 0.0 = NaN`
+/// in dot-product scoring). Non-finite values (`NaN`, `±Inf`) are preserved.
+#[inline]
+#[must_use]
+pub(crate) fn clamp_finite_f32_for_f16(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(-F16_MAX_FINITE_F32, F16_MAX_FINITE_F32)
+    } else {
+        value
+    }
+}
+
 /// Encode an f32 slice to f16, appending to `dst` — the per-element `f32→f16`
 /// conversion at the heart of every index build (`InMemoryVectorIndex::from_vectors`,
 /// FSVI writes).
+///
+/// Finite values with `|v| > 65504.0` are clamped to `[-65504.0, 65504.0]` so
+/// they saturate to `±f16::MAX` rather than overflowing to `±f16::INFINITY`.
 ///
 /// Runtime-dispatches to F16C `vcvtps2ph` (8 f16/instruction) when
 /// available; the software `half::f16::from_f32` is the fallback.
@@ -808,8 +828,8 @@ pub fn encode_f32_to_f16_extend(src: &[f32], dst: &mut Vec<f16>) {
 }
 
 /// Hand-written AVX2+F16C f32→f16 encoder (`vcvtps2ph`, round-to-nearest-even).
-/// Bit-identical to `half::f16::from_f32` for finite inputs (both IEEE
-/// round-to-nearest-even); proven by `avx2_f16encode_matches_generic`.
+/// Clamps finite inputs to `[-65504.0, 65504.0]` while preserving non-finite
+/// values (`NaN`, `±Inf`), matching [`encode_f32_to_f16_extend_generic`].
 ///
 /// # Safety
 /// Caller must ensure `avx2` + `f16c` are available (the dispatch in
@@ -820,12 +840,18 @@ pub fn encode_f32_to_f16_extend(src: &[f32], dst: &mut Vec<f16>) {
 #[allow(clippy::cast_ptr_alignment)] // unaligned loadu/storeu intrinsics
 pub(super) unsafe fn encode_f32_to_f16_extend_avx2(src: &[f32], dst: &mut Vec<f16>) {
     use core::arch::x86_64::{
-        __m128i, _MM_FROUND_TO_NEAREST_INT, _mm_storeu_si128, _mm256_cvtps_ph, _mm256_loadu_ps,
+        __m128i, _CMP_GT_OQ, _CMP_LT_OQ, _MM_FROUND_TO_NEAREST_INT, _mm_storeu_si128,
+        _mm256_and_ps, _mm256_blendv_ps, _mm256_cmp_ps, _mm256_cvtps_ph, _mm256_loadu_ps,
+        _mm256_max_ps, _mm256_min_ps, _mm256_set1_ps,
     };
     let n = src.len();
     let chunks = n / 8;
     dst.reserve(n);
     let base = dst.len();
+    let min_v = _mm256_set1_ps(-F16_MAX_FINITE_F32);
+    let max_v = _mm256_set1_ps(F16_MAX_FINITE_F32);
+    let pos_inf = _mm256_set1_ps(f32::INFINITY);
+    let neg_inf = _mm256_set1_ps(f32::NEG_INFINITY);
     // `half::f16` is `repr(transparent)` over `u16`, so we write the converted f16
     // bits straight into the Vec's spare capacity (no per-element push — that was
     // the bottleneck) and bump the length once.
@@ -836,11 +862,17 @@ pub(super) unsafe fn encode_f32_to_f16_extend_avx2(src: &[f32], dst: &mut Vec<f1
         let out = dst.as_mut_ptr().add(base).cast::<u16>();
         for c in 0..chunks {
             let x = _mm256_loadu_ps(src.as_ptr().add(c * 8));
-            let h = _mm256_cvtps_ph::<{ _MM_FROUND_TO_NEAREST_INT }>(x);
+            let is_finite = _mm256_and_ps(
+                _mm256_cmp_ps::<{ _CMP_GT_OQ }>(x, neg_inf),
+                _mm256_cmp_ps::<{ _CMP_LT_OQ }>(x, pos_inf),
+            );
+            let clamped = _mm256_min_ps(_mm256_max_ps(x, min_v), max_v);
+            let safe = _mm256_blendv_ps(x, clamped, is_finite);
+            let h = _mm256_cvtps_ph::<{ _MM_FROUND_TO_NEAREST_INT }>(safe);
             _mm_storeu_si128(out.add(c * 8).cast::<__m128i>(), h);
         }
         for (i, &v) in src.iter().enumerate().skip(chunks * 8) {
-            *out.add(i) = f16::from_f32(v).to_bits();
+            *out.add(i) = f16::from_f32(clamp_finite_f32_for_f16(v)).to_bits();
         }
         dst.set_len(base + n);
     }
@@ -850,5 +882,64 @@ pub(super) unsafe fn encode_f32_to_f16_extend_avx2(src: &[f32], dst: &mut Vec<f1
 /// (doc-hidden) for the bench A/B.
 #[doc(hidden)]
 pub fn encode_f32_to_f16_extend_generic(src: &[f32], dst: &mut Vec<f16>) {
-    dst.extend(src.iter().map(|&v| f16::from_f32(v)));
+    dst.extend(src.iter().map(|&v| f16::from_f32(clamp_finite_f32_for_f16(v))));
+}
+
+#[cfg(test)]
+mod wp_se_fs_01_f16_clamp_tests {
+    use super::*;
+
+    #[test]
+    fn clamp_finite_f32_for_f16_saturates_overflow_and_preserves_non_finite() {
+        assert_eq!(clamp_finite_f32_for_f16(100_000.0), F16_MAX_FINITE_F32);
+        assert_eq!(clamp_finite_f32_for_f16(-100_000.0), -F16_MAX_FINITE_F32);
+        assert_eq!(clamp_finite_f32_for_f16(65_504.0), 65_504.0);
+        assert_eq!(clamp_finite_f32_for_f16(-65_504.0), -65_504.0);
+        assert_eq!(clamp_finite_f32_for_f16(0.5), 0.5);
+        assert!(clamp_finite_f32_for_f16(f32::NAN).is_nan());
+        assert_eq!(clamp_finite_f32_for_f16(f32::INFINITY), f32::INFINITY);
+        assert_eq!(clamp_finite_f32_for_f16(f32::NEG_INFINITY), f32::NEG_INFINITY);
+    }
+
+    #[test]
+    fn encode_f32_to_f16_extend_clamps_overflow_in_simd_and_tail() {
+        // 11 elements => 1 full AVX2 chunk (8 lanes) + 3-element scalar tail.
+        let src = [
+            100_000.0_f32,
+            -100_000.0,
+            65_520.0,
+            -65_520.0,
+            1.5,
+            -2.5,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            70_000.0,
+            -70_000.0,
+        ];
+        let mut generic = Vec::new();
+        encode_f32_to_f16_extend_generic(&src, &mut generic);
+        let mut dispatched = Vec::new();
+        encode_f32_to_f16_extend(&src, &mut dispatched);
+
+        assert_eq!(generic.len(), src.len());
+        assert_eq!(dispatched.len(), src.len());
+        assert_eq!(generic[0], f16::MAX);
+        assert_eq!(generic[1], f16::MIN);
+        assert_eq!(generic[2], f16::MAX);
+        assert_eq!(generic[3], f16::MIN);
+        assert!(generic[6].is_infinite() && generic[6].is_sign_positive());
+        assert!(generic[7].is_infinite() && generic[7].is_sign_negative());
+        assert!(generic[8].is_nan());
+        assert_eq!(generic[9], f16::MAX);
+        assert_eq!(generic[10], f16::MIN);
+
+        for (g, d) in generic.iter().zip(dispatched.iter()) {
+            if g.is_nan() {
+                assert!(d.is_nan());
+            } else {
+                assert_eq!(g.to_bits(), d.to_bits());
+            }
+        }
+    }
 }

@@ -372,3 +372,78 @@ fn quantization_format_serialize() {
         assert_eq!(fmt, &back);
     }
 }
+
+#[test]
+fn single_tier_vector_count_mismatch_is_warning() {
+    let mut m = valid_manifest();
+    m.vector_artifacts = vec![sample_vector_artifact("vectors/shard_0.fsvi", 50)];
+    m.repair_descriptors[0].protected_artifact = "vectors/shard_0.fsvi".into();
+    refresh_manifest_hash(&mut m);
+    let r = validate_manifest(&m);
+    assert!(r.is_valid(), "vector count mismatch should be warning, not error");
+    assert!(
+        r.warnings()
+            .iter()
+            .any(|f| f.check == "vector_count_consistency"),
+        "expected vector_count_consistency warning, got: {:#?}",
+        r.findings
+    );
+}
+
+#[test]
+fn two_tier_vector_count_mismatch_is_warning() {
+    let mut m = valid_manifest();
+    m.vector_artifacts = vec![
+        sample_vector_artifact("vectors/fast.fsvi", 100),
+        sample_vector_artifact("vectors/quality.fsvi", 50),
+    ];
+    m.vector_artifacts[1].embedder_tier = EmbedderTierTag::Quality;
+    m.repair_descriptors[0].protected_artifact = "vectors/fast.fsvi".into();
+    refresh_manifest_hash(&mut m);
+    let r = validate_manifest(&m);
+    assert!(r.is_valid(), "two-tier vector mismatch should be warning, not error");
+    assert!(
+        r.warnings()
+            .iter()
+            .any(|f| f.check == "vector_count_consistency"),
+        "expected vector_count_consistency warning for 150 vs 100/200, got: {:#?}",
+        r.findings
+    );
+}
+
+#[test]
+fn vector_count_overflow_uses_checked_mul_not_saturation() {
+    let mut m = valid_manifest();
+    // (u64::MAX / 2) + 1 overflows * 2; checked_mul(2) returns None so u64::MAX must warn.
+    m.total_documents = (u64::MAX / 2) + 1;
+    m.lexical_artifacts[0].document_count = m.total_documents;
+    m.vector_artifacts = vec![sample_vector_artifact("vectors/shard_0.fsvi", u64::MAX)];
+    m.repair_descriptors[0].protected_artifact = "vectors/shard_0.fsvi".into();
+    refresh_manifest_hash(&mut m);
+    let r = validate_manifest(&m);
+    assert!(r.is_valid(), "overflow edge case should warn, not error");
+    assert!(
+        r.warnings()
+            .iter()
+            .any(|f| f.check == "vector_count_consistency"),
+        "expected vector_count_consistency warning when total_documents * 2 overflows, got: {:#?}",
+        r.findings
+    );
+}
+
+#[test]
+fn single_tier_vector_count_exact_match_has_no_vector_warning() {
+    let mut m = valid_manifest();
+    m.vector_artifacts = vec![sample_vector_artifact("vectors/shard_0.fsvi", m.total_documents)];
+    m.repair_descriptors[0].protected_artifact = "vectors/shard_0.fsvi".into();
+    refresh_manifest_hash(&mut m);
+    let r = validate_manifest(&m);
+    assert!(r.is_valid(), "findings: {:#?}", r.findings);
+    assert!(
+        !r.warnings()
+            .iter()
+            .any(|f| f.check == "vector_count_consistency"),
+        "unexpected vector_count_consistency warning on exact match: {:#?}",
+        r.findings
+    );
+}

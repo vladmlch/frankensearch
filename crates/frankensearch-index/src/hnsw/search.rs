@@ -17,7 +17,7 @@ use super::fingerprint::{
 use super::topology::{ann_topology_error, validate_hnsw_topology};
 use super::types::{
     AnnFallbackReason, AnnSearchStats, DistDotBudget, HNSW_PARALLEL_INSERT_MIN_POINTS_PER_THREAD,
-    HnswConfig, HnswHitResolution, HnswIndex, HnswSourceIdentityV1,
+    HnswConfig, HnswHitResolution, HnswIndex, HnswSourceIdentityV1, OwnedHnswIo,
 };
 
 impl HnswIndex {
@@ -696,6 +696,7 @@ impl HnswIndex {
             config,
             vector_fingerprint,
             source_identity: None,
+            _native_io: OwnedHnswIo::none(),
         })
     }
 }
