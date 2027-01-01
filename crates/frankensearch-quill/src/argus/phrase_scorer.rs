@@ -661,21 +661,17 @@ impl<'a> PhraseScorer<'a> {
             });
         }
         let prefix_constant_score = !prefix_gate.is_empty() && slots.len() == 1;
-        if !prefix_constant_score
-            && slots.iter().any(|slot| {
-                slot.alternatives
-                    .iter()
-                    .any(|cursor| cursor.doc().is_some())
-            })
-            && snapshot
-                .average_field_length()
-                .is_none_or(|average| average <= 0.0)
-        {
-            return Err(ArgusError::InvalidSnapshot {
-                field_ord: snapshot.field_ord(),
-                reason: "a scored phrase requires a positive raw average field length",
-            });
-        }
+        let has_active_doc = slots.iter().any(|slot| {
+            slot.alternatives
+                .iter()
+                .any(|cursor| cursor.doc().is_some())
+        });
+        validate_scored_phrase_average_field_length(
+            prefix_constant_score,
+            has_active_doc,
+            snapshot.average_field_length(),
+            snapshot.field_ord(),
+        )?;
 
         let segment_num_docs = segment_num_docs.unwrap_or(0);
         for slot in &mut slots {
@@ -1109,4 +1105,53 @@ fn validate_phrase_cursor_state(
         });
     }
     Ok(())
+}
+
+
+/// Validate that a scored phrase snapshot provides a strictly positive raw average field length.
+pub(crate) fn validate_scored_phrase_average_field_length(
+    prefix_constant_score: bool,
+    has_active_doc: bool,
+    average_field_length: Option<f32>,
+    field_ord: u16,
+) -> Result<(), ArgusError> {
+    if !prefix_constant_score
+        && has_active_doc
+        && average_field_length.is_none_or(|average| average <= 0.0)
+    {
+        return Err(ArgusError::InvalidSnapshot {
+            field_ord,
+            reason: "a scored phrase requires a positive raw average field length",
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod n94_phrase_scorer_boundary_tests {
+    use super::validate_scored_phrase_average_field_length;
+    use crate::argus::ArgusError;
+
+    #[test]
+    fn n94_phrase_scorer_rejects_zero_negative_and_none_avg_len_accepts_sub_unit_positive() {
+        // Zero average field length must be rejected (kills `<= 0.0` -> `< 0.0` mutant).
+        assert!(matches!(
+            validate_scored_phrase_average_field_length(false, true, Some(0.0), 7),
+            Err(ArgusError::InvalidSnapshot { field_ord: 7, .. })
+        ));
+        // Negative average field length must be rejected (kills `<= 0.0` -> `== 0.0` mutant).
+        assert!(matches!(
+            validate_scored_phrase_average_field_length(false, true, Some(-0.25), 7),
+            Err(ArgusError::InvalidSnapshot { field_ord: 7, .. })
+        ));
+        // Missing average field length must be rejected.
+        assert!(matches!(
+            validate_scored_phrase_average_field_length(false, true, None, 7),
+            Err(ArgusError::InvalidSnapshot { field_ord: 7, .. })
+        ));
+        // Strictly positive sub-unit average (0.5) must be accepted (kills `<= 0.0` -> `<= 1.0`).
+        assert!(validate_scored_phrase_average_field_length(false, true, Some(0.5), 7).is_ok());
+        // Prefix-constant-score bypasses the check cleanly.
+        assert!(validate_scored_phrase_average_field_length(true, true, Some(0.0), 7).is_ok());
+    }
 }

@@ -151,9 +151,7 @@ impl AssumedRemoteApi {
 
         let mut last_err = None;
         'retry: for attempt in 0..=self.config.max_retries {
-            if attempt > 0 {
-                let multiplier = 1_u32.checked_shl((attempt - 1).min(31)).unwrap_or(u32::MAX);
-                let backoff = self.config.retry_base_delay.saturating_mul(multiplier);
+            if let Some(backoff) = retry_backoff_delay(self.config.retry_base_delay, attempt) {
                 debug!(
                     provider = safe_provider.as_str(),
                     attempt,
@@ -269,5 +267,38 @@ impl AssumedRemoteApi {
         Err(last_err.unwrap_or_else(|| {
             bounded_embedding_failure(self.provider.as_ref(), "all retries exhausted")
         }))
+    }
+}
+
+
+/// Compute exponential retry backoff delay for a 0-indexed attempt.
+/// Attempt 0 is the initial try (no backoff); attempts >= 1 scale by 2^(attempt - 1) with saturation.
+pub(crate) fn retry_backoff_delay(base_delay: std::time::Duration, attempt: u32) -> Option<std::time::Duration> {
+    if attempt == 0 {
+        return None;
+    }
+    let multiplier = 1_u32.checked_shl((attempt - 1).min(31)).unwrap_or(u32::MAX);
+    Some(base_delay.saturating_mul(multiplier))
+}
+
+#[cfg(test)]
+mod n94_retry_backoff_tests {
+    use super::retry_backoff_delay;
+    use std::time::Duration;
+
+    #[test]
+    fn n94_retry_backoff_delay_kills_attempt_threshold_and_shift_mutants() {
+        let base = Duration::from_millis(50);
+        // Attempt 0 must never sleep (kills attempt >= 0 mutation).
+        assert_eq!(retry_backoff_delay(base, 0), None);
+        // Attempt 1 must sleep 1x base (kills attempt > 1 and attempt + 1 mutations).
+        assert_eq!(retry_backoff_delay(base, 1), Some(Duration::from_millis(50)));
+        // Attempt 2 must sleep 2x base.
+        assert_eq!(retry_backoff_delay(base, 2), Some(Duration::from_millis(100)));
+        // Attempt 3 must sleep 4x base.
+        assert_eq!(retry_backoff_delay(base, 3), Some(Duration::from_millis(200)));
+        // High attempt count saturates safely without panicking or wrapping to zero.
+        let high = retry_backoff_delay(base, 35).expect("attempt 35 must return Some");
+        assert!(high >= Duration::from_millis(200));
     }
 }
