@@ -5,7 +5,7 @@
 //! `search_top_k`, and treats `ScalarQuantizer::fit` as infallible.
 
 use frankensearch_index::{
-    dot_product_f32_f32, Quantization, ScalarQuantizer, VectorIndex, VectorIndexWriter,
+    dot_product_f32_f32, Quantization, ScalarQuantizer, VectorIndex,
 };
 use std::collections::HashMap;
 use tempfile::TempDir;

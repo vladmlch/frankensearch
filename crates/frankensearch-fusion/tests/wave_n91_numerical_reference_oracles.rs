@@ -60,8 +60,8 @@ fn rrf_exact_analytical_tie_breaking_and_boundary_controls() {
         fused[1].rrf_score
     );
     // Score matches 1/(60+1) + 1/(60+2) or 1/60 + 1/61 (verify exact analytical match)
-    let exp_1based = (1.0f64 / 61.0 + 1.0f64 / 62.0);
-    let exp_0based = (1.0f64 / 60.0 + 1.0f64 / 61.0);
+    let exp_1based = 1.0f64 / 61.0 + 1.0f64 / 62.0;
+    let exp_0based = 1.0f64 / 60.0 + 1.0f64 / 61.0;
     assert!(
         (fused[0].rrf_score - exp_1based).abs() < 1e-6 || (fused[0].rrf_score - exp_0based).abs() < 1e-6,
         "RRF score {} did not match analytical formula ({} or {})",
