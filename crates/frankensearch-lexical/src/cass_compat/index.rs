@@ -621,11 +621,7 @@ impl CassTantivyIndex {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-        let ms_since_last = if last_merge_ts > 0 {
-            now_ms - last_merge_ts
-        } else {
-            -1
-        };
+        let ms_since_last = merge_age_ms(last_merge_ts, now_ms);
         CassMergeStatus {
             segment_count: self.segment_count(),
             last_merge_ts,
@@ -1002,4 +998,28 @@ fn build_cass_tantivy_document_ref(
     d.add_text(fields.content_prefix, content_prefix);
     d.add_text(fields.preview, preview);
     d
+}
+
+fn merge_age_ms(last_merge_ts: i64, now_ms: i64) -> i64 {
+    if last_merge_ts > 0 {
+        now_ms - last_merge_ts
+    } else {
+        -1
+    }
+}
+
+#[cfg(test)]
+mod n96_merge_age_tests {
+    use super::*;
+
+    #[test]
+    fn n96_fs_057_zero_merge_timestamp_means_no_prior_merge() {
+        assert_eq!(
+            merge_age_ms(0, 100),
+            -1,
+            "zero is the uninitialized merge timestamp"
+        );
+        assert_eq!(merge_age_ms(100, 100), 0);
+        assert_eq!(merge_age_ms(90, 100), 10);
+    }
 }

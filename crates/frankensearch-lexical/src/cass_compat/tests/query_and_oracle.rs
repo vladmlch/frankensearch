@@ -948,3 +948,67 @@ fn cass_regex_globs_match_whole_terms_and_fail_closed() {
         ));
     }
 }
+
+#[test]
+fn n96_fs_055_one_batch_uses_serial_submission() {
+    let one = cass_parallel_add_plan(4_096, 8, 512, 2_048, 1);
+    assert_eq!(one.batch_count, 1);
+    assert_eq!(one.batch_docs, 4_096);
+    assert!(!one.parallel_batches, "a single batch does not fan out");
+    let two = cass_parallel_add_plan(4_096, 8, 512, 2_048, 2);
+    assert_eq!(two.batch_count, 2);
+    assert!(two.parallel_batches);
+}
+
+#[cfg(feature = "tantivy-oracle")]
+#[test]
+fn n96_fs_056_cutoff_ties_charge_copied_identity_bytes_to_result_budget() {
+    use super::super::query::{
+        MAX_CASS_ORACLE_DOCUMENT_ID_AGGREGATE_BYTES, MAX_CASS_ORACLE_DOCUMENT_ID_BYTES,
+    };
+
+    let directory = tempfile::tempdir().expect("temporary oracle fixture");
+    let mut index = CassTantivyIndex::open_or_create_with_writer_parallelism(
+        &directory.path().join("lexical"),
+        1,
+    )
+    .expect("open fixture");
+    let source_id = "s".repeat(MAX_CASS_ORACLE_DOCUMENT_ID_BYTES - 6);
+    let at_budget =
+        MAX_CASS_ORACLE_DOCUMENT_ID_AGGREGATE_BYTES / (2 * MAX_CASS_ORACLE_DOCUMENT_ID_BYTES);
+    let documents: Vec<_> = (0..=at_budget)
+        .map(|ordinal| CassDocumentRef {
+            agent: "fixture",
+            workspace: None,
+            workspace_original: None,
+            source_path: "fixture.jsonl",
+            msg_idx: 10_000 + u64::try_from(ordinal).unwrap(),
+            created_at: None,
+            title: None,
+            content: "same term",
+            source_id: &source_id,
+            origin_kind: "local",
+            origin_host: None,
+            conversation_id: None,
+        })
+        .collect();
+    index
+        .add_cass_document_refs(&documents)
+        .expect("index fixture");
+    index.commit().expect("commit fixture");
+
+    let filters = CassQueryFilters::default();
+    let boundary = index
+        .cass_oracle_observe_query("same", &filters, 1, at_budget - 1)
+        .expect("fetch and tie copies exactly at the identity byte budget");
+    assert_eq!(boundary.cutoff_tie_group.len(), at_budget);
+    assert!(!boundary.cutoff_tie_complete);
+    assert!(
+        matches!(
+            index.cass_oracle_observe_query("same", &filters, 1, at_budget),
+            Err(SearchError::InvalidConfig { field, .. })
+                if field == "cass_oracle.aggregate_document_identity_bytes"
+        ),
+        "one more tied result must exceed the aggregate identity byte budget"
+    );
+}

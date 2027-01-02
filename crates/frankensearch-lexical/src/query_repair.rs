@@ -717,3 +717,21 @@ mod n93_a04_010_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod n96_query_repair_tests {
+    use super::*;
+
+    #[test]
+    fn n96_fs_065_plain_negated_group_needs_no_boost_repair() {
+        let query = "(alpha -beta)";
+        let observed = std::panic::catch_unwind(|| repair_boosted_group_negation(query))
+            .expect("a closed group at the end of a query must parse normally");
+        assert_eq!(observed.as_ref(), query);
+        assert!(matches!(observed, Cow::Borrowed(_)));
+        assert_eq!(
+            repair_boosted_group_negation("(alpha -beta)^2").as_ref(),
+            query
+        );
+    }
+}
