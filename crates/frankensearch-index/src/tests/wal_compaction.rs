@@ -909,7 +909,7 @@ fn wal_finite_overflow_and_precision_match_full_build_before_and_after_compactio
             .into_iter()
             .map(|hit| {
                 assert!(hit.score.is_finite(), "all test scores must be finite");
-                hit.doc_id
+                hit.doc_id.to_string()
             })
             .collect()
     }
