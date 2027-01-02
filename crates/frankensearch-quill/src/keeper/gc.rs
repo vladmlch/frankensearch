@@ -1425,3 +1425,24 @@ pub(in crate::keeper) fn retired_segment_ids(
         .filter(|segment_id| !retained.contains(segment_id))
         .collect())
 }
+
+#[cfg(all(test, unix))]
+mod n96_unix_time_tests {
+    use super::*;
+
+    #[test]
+    fn n96_fs_075_unix_epoch_first_fractional_second_round_trips() {
+        let epoch = SystemTime::UNIX_EPOCH;
+        assert_eq!(unix_system_time(0, 0), Some(epoch));
+        assert_eq!(
+            unix_system_time(0, 250_000_000),
+            epoch.checked_add(Duration::from_millis(250)),
+            "epoch plus a fractional second is a nonnegative timestamp"
+        );
+        assert_eq!(
+            unix_system_time(-1, 750_000_000),
+            epoch.checked_sub(Duration::from_millis(250))
+        );
+        assert_eq!(unix_system_time(0, 1_000_000_000), None);
+    }
+}

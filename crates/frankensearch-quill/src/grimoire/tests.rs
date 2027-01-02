@@ -1318,3 +1318,31 @@ fn arbitrary_and_unaligned_bytes_never_panic() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn n96_fs_071_entry_count_excludes_framing_bytes() {
+    // A block with 12 bytes has ten entry bytes after the two-byte header;
+    // two entries need at least fourteen bytes before decoding any key.
+    let mut dictionary = 1_u32.to_le_bytes().to_vec();
+    write_vint(3, &mut dictionary);
+    dictionary.extend_from_slice(&[0, 0, b'a']);
+    write_vint(0, &mut dictionary);
+    dictionary.extend_from_slice(&2_u16.to_le_bytes());
+    dictionary.extend_from_slice(&[0; 10]);
+    let sections = TermSectionLengths {
+        postings: 0,
+        positions: None,
+        blockmax: 0,
+    };
+    assert!(
+        matches!(
+            TermDictionary::parse(&dictionary, KEYWORD_SCHEMA, sections),
+            Err(TermDictionaryError::ImplausibleEntryCount {
+                block_index: 0,
+                entry_count: 2,
+                byte_len: 12,
+            })
+        ),
+        "framing bytes do not pay for dictionary entries"
+    );
+}

@@ -1121,3 +1121,28 @@ mod tests {
 
     // ─── bd-18qk tests end ───
 }
+
+#[cfg(test)]
+mod n96_snapshot_time_tests {
+    use super::*;
+
+    #[test]
+    fn n96_fs_033_negative_export_clock_does_not_reduce_imported_age() {
+        let collector = FeedbackCollector::new(FeedbackConfig {
+            enabled: true,
+            decay_halflife_hours: 24.0,
+            ..FeedbackConfig::default()
+        });
+        // A previously imported entry may precede the exporting epoch.
+        // The archive clock itself cannot be negative, so treat it as zero.
+        let snapshot = r#"{"schema_version":1,"exported_elapsed_secs":-86400,"boosts":{"doc":{"raw_boost":2.0,"positive_signals":10,"negative_signals":0,"last_signal_secs":-259200}}}"#;
+        collector
+            .import_boost_map(snapshot)
+            .expect("import snapshot");
+        let boost = collector.get_boost("doc");
+        assert!(
+            (boost - 1.125).abs() < 0.01,
+            "a negative export clock cannot make a 72-hour-old boost newer: {boost}"
+        );
+    }
+}

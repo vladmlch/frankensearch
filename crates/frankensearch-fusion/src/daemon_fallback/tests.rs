@@ -1236,3 +1236,21 @@ fn overloaded_sets_backoff_and_skips_immediate_retry() {
 
     assert_eq!(calls_after_first, calls_after_second);
 }
+
+#[test]
+fn n96_fs_030_diagnostic_reason_byte_budget_is_inclusive() {
+    let connection = test_connection("reason-fixture");
+    let maximum = "é".repeat(128); // Exactly 256 bytes but only 128 characters.
+    let fallback = "daemon identity validation failed";
+    let reported = |candidate: &str| match unverifiable_daemon_space(&connection, candidate) {
+        SearchError::UnverifiableRemoteSpace { reason, .. } => reason,
+        other => panic!("unexpected diagnostic kind: {other:?}"),
+    };
+    assert_eq!(
+        reported(&maximum),
+        maximum,
+        "valid 256-byte diagnostic must be retained"
+    );
+    assert_eq!(reported(&format!("{maximum}x")), fallback);
+    assert_eq!(reported("control\ncharacter"), fallback);
+}

@@ -809,3 +809,53 @@ fn arbitrary_bytes_never_panic_parser_or_cursor() {
         }
     }
 }
+
+#[test]
+fn n96_fs_078_numeric_section_reads_at_exact_byte_ceiling() -> TestResult {
+    let encoded = EncodedNumericSection::encode(
+        NUMERIC_TEST_SCHEMA,
+        0,
+        2,
+        &[
+            NumericFieldInput::new(0, &[NumericEntry::i64(-4, 0)]),
+            NumericFieldInput::new(1, &[NumericEntry::u64(9, 1)]),
+        ],
+    )?;
+    let exact = u64::try_from(encoded.as_bytes().len())?;
+    let at = NumericSection::parse_with_limits(
+        encoded.as_bytes(),
+        NUMERIC_TEST_SCHEMA,
+        0,
+        2,
+        NumericLimits {
+            max_section_bytes: exact,
+            ..NumericLimits::default()
+        },
+    )
+    .expect("numeric section should decode at exact byte ceiling");
+    assert_eq!(
+        at.field(0)
+            .expect("signed field")
+            .entries()
+            .collect::<Vec<_>>(),
+        vec![NumericEntry::i64(-4, 0)]
+    );
+    assert!(matches!(
+        NumericSection::parse_with_limits(
+            encoded.as_bytes(),
+            NUMERIC_TEST_SCHEMA,
+            0,
+            2,
+            NumericLimits {
+                max_section_bytes: exact - 1,
+                ..NumericLimits::default()
+            },
+        ),
+        Err(NumericCodecError::ResourceLimit {
+            resource: "section bytes",
+            actual,
+            limit,
+        }) if actual == exact && limit == exact - 1
+    ));
+    Ok(())
+}

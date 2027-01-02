@@ -836,3 +836,36 @@ fn labruntime_delta_to_keeper_swap_has_no_visibility_gap() {
     assert!(report.oracle_report.all_passed());
     assert!(report.invariant_violations.is_empty());
 }
+
+#[test]
+fn n96_fs_073_segment_stats_sum_all_live_delta_footprints() {
+    let index = QuillIndex::in_memory(deterministic_config()).expect("memory index");
+    let empty = index.segment_stats().expect("initial segment stats");
+    let generation = index
+        .snapshot()
+        .unwrap()
+        .loaded_manifest()
+        .manifest
+        .generation;
+    let mut first = DeltaSegment::new(DEFAULT_SCHEMA, 0, usize::MAX).expect("first lease");
+    apply_sealable_delta_document(&mut first, 0, "source", "alpha", 1);
+    let first_bytes = u64::try_from(first.bytes_used()).unwrap();
+    let mut second = DeltaSegment::new(DEFAULT_SCHEMA, u64::from(DOC_ORDS_PER_LEASE), usize::MAX)
+        .expect("second lease");
+    apply_sealable_delta_document(&mut second, DOC_ORDS_PER_LEASE, "survivor", "beta", 1);
+    let second_bytes = u64::try_from(second.bytes_used()).unwrap();
+    assert!(first_bytes > 0 && second_bytes > 0);
+    index
+        .publish_delta_table(vec![
+            Arc::new(first.freeze(generation)),
+            Arc::new(second.freeze(generation)),
+        ])
+        .expect("publish both leases");
+    let actual = index
+        .segment_stats()
+        .expect("nonempty Delta memory accounting");
+    assert_eq!(actual.delta_segments, 2);
+    assert_eq!(actual.live_docs, 2);
+    assert_eq!(actual.delta_memory_bytes, first_bytes + second_bytes);
+    assert!(actual.delta_memory_bytes > empty.delta_memory_bytes);
+}
