@@ -556,14 +556,20 @@ fn check_activation_invariants(m: &GenerationManifest, f: &mut Vec<ValidationFin
 }
 
 fn check_document_count_consistency(m: &GenerationManifest, f: &mut Vec<ValidationFinding>) {
-    let vector_total: u64 = m
+    // Preserve the actual totals for a diagnostic. Saturating to u64::MAX
+    // can mistake an overfull artifact set for a declared u64::MAX count.
+    // Fewer than 2^64 artifacts with at most u64::MAX rows fit in u128.
+    let vector_total: u128 = m
         .vector_artifacts
         .iter()
-        .fold(0u64, |acc, a| acc.saturating_add(a.vector_count));
-    let lexical_total: u64 = m
+        .map(|a| u128::from(a.vector_count))
+        .sum();
+    let lexical_total: u128 = m
         .lexical_artifacts
         .iter()
-        .fold(0u64, |acc, a| acc.saturating_add(a.document_count));
+        .map(|a| u128::from(a.document_count))
+        .sum();
+    let declared_total = u128::from(m.total_documents);
 
     // Vector count should match declared total (per tier, so may be 2x for two-tier).
     // We only warn if there's a gross mismatch.
@@ -576,7 +582,7 @@ fn check_document_count_consistency(m: &GenerationManifest, f: &mut Vec<Validati
         });
     }
 
-    if !m.lexical_artifacts.is_empty() && lexical_total != m.total_documents {
+    if !m.lexical_artifacts.is_empty() && lexical_total != declared_total {
         f.push(ValidationFinding {
             check: "lexical_document_count",
             severity: FindingSeverity::Warning,
@@ -590,8 +596,8 @@ fn check_document_count_consistency(m: &GenerationManifest, f: &mut Vec<Validati
     // For two-tier, vector_total may be 2 * total_documents (fast + quality tier).
     // Flag only if it doesn't match any reasonable multiple.
     if !m.vector_artifacts.is_empty()
-        && vector_total != m.total_documents
-        && Some(vector_total) != m.total_documents.checked_mul(2)
+        && vector_total != declared_total
+        && Some(vector_total) != m.total_documents.checked_mul(2).map(u128::from)
     {
         f.push(ValidationFinding {
             check: "vector_count_consistency",

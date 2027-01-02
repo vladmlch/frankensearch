@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use crate::SearchError;
 
-use super::tests_support::{refresh_manifest_hash, sample_vector_artifact, valid_manifest};
+use super::tests_support::{
+    refresh_manifest_hash, sample_lexical_artifact, sample_vector_artifact, valid_manifest,
+};
 use super::*;
 
 #[test]
@@ -493,4 +495,38 @@ fn single_tier_vector_count_exact_match_has_no_vector_warning() {
         "unexpected vector_count_consistency warning on exact match: {:#?}",
         r.findings
     );
+}
+
+#[test]
+fn artifact_totals_over_u64_max_do_not_alias_the_declared_document_count() {
+    let mut m = valid_manifest();
+    m.total_documents = u64::MAX;
+    m.vector_artifacts[0].vector_count = u64::MAX;
+    m.lexical_artifacts[0].document_count = u64::MAX;
+    refresh_manifest_hash(&mut m);
+    let at_limit = validate_manifest(&m);
+    assert!(at_limit.is_valid(), "findings: {:?}", at_limit.findings);
+    assert!(!at_limit.warnings().iter().any(|f| matches!(
+        f.check,
+        "vector_count_consistency" | "lexical_document_count"
+    )));
+
+    m.vector_artifacts
+        .push(sample_vector_artifact("vectors/extra.fsvi", 1));
+    m.lexical_artifacts
+        .push(sample_lexical_artifact("lexical/extra", 1));
+    refresh_manifest_hash(&mut m);
+    let overflow = validate_manifest(&m);
+    assert!(overflow.is_valid(), "counts are warning-level findings");
+    for check in ["vector_count_consistency", "lexical_document_count"] {
+        let warnings = overflow.warnings();
+        let finding = warnings
+            .iter()
+            .find(|f| f.check == check)
+            .expect("overflowed total must warn rather than match u64::MAX");
+        assert!(
+            finding.message.contains("18446744073709551616"),
+            "diagnostic should preserve the exact overflowed total: {finding:?}"
+        );
+    }
 }
