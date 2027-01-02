@@ -325,6 +325,10 @@ pub(super) struct HnswTopologyPoint {
 /// Stored strictly *after* `hnsw` in [`HnswIndex`] so Rust's declaration-order
 /// field drop always destroys `hnsw` before reclaiming `HnswIo` and unmapping
 /// the `.hnsw.data` sidecar.
+///
+/// Strong point handles produced by the graph iterator also borrow mmap
+/// contents. Keep those handles scoped under the owner; never retain them
+/// across a move or drop of the owning graph, including on unwind.
 pub(super) struct OwnedHnswIo {
     ptr: *mut HnswIo,
 }

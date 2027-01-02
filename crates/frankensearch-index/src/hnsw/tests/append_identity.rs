@@ -1,4 +1,7 @@
 use std::path::Path;
+use std::sync::{Arc, Weak};
+
+use hnsw_rs::prelude::Point;
 
 use crate::VectorIndex;
 
@@ -12,6 +15,35 @@ use super::super::types::{
 use super::{
     normalized_vector, ready_generation_paths, reject_hnsw_metadata_publish, temp_path, write_index,
 };
+
+type PointIdentity = (usize, Weak<Point<'static, f32>>);
+
+fn record_point_identities(graph: &HnswIndex) -> Vec<PointIdentity> {
+    // Mmap-backed points must not outlive the graph owner's mapping. A Weak
+    // retains allocation identity (so a replacement cannot reuse the address)
+    // without extending the life of the Point or its borrowed vector data.
+    graph
+        .hnsw
+        .get_point_indexation()
+        .into_iter()
+        .map(|point| (point.get_origin_id(), Arc::downgrade(&point)))
+        .collect()
+}
+
+fn assert_point_identities_retained(graph: &HnswIndex, expected: &[PointIdentity]) {
+    for (origin_id, old) in expected {
+        let retained = graph
+            .hnsw
+            .get_point_indexation()
+            .into_iter()
+            .find(|point| point.get_origin_id() == *origin_id)
+            .expect("retained original point");
+        assert!(
+            Weak::ptr_eq(old, &Arc::downgrade(&retained)),
+            "must reuse graph node {origin_id}"
+        );
+    }
+}
 
 fn append_test_source(
     path: &Path,
@@ -37,7 +69,7 @@ fn append_test_source(
     }
     writer.finish().expect("finish source");
     crate::ValidatedFsviBytes::from_arc(
-        std::sync::Arc::<[u8]>::from(std::fs::read(path).expect("source bytes")),
+        Arc::<[u8]>::from(std::fs::read(path).expect("source bytes")),
         &binding,
     )
     .expect("validated source")
@@ -62,7 +94,7 @@ fn incremental_append_loaded_graph_preserves_nodes_and_searches_after_reload() {
     let (loaded, load) =
         HnswIndex::load_with_disposition(&ann_path, &prior.index).expect("native prior load");
     assert_eq!(load, HnswLoadDisposition::Native);
-    let old_points: Vec<_> = loaded.hnsw.get_point_indexation().into_iter().collect();
+    let old_points = record_point_identities(&loaded);
     let (loaded, noop) = loaded
         .append_from_vector_index(&prior.index, &prior.index)
         .expect("no-change append");
@@ -75,18 +107,7 @@ fn incremental_append_loaded_graph_preserves_nodes_and_searches_after_reload() {
     assert_eq!(disposition, HnswAppendDisposition::Appended { inserted: 1 });
     assert_eq!(appended.source_positions[0], 1);
     assert_eq!(appended.source_positions[32], 0);
-    for old in &old_points {
-        let retained = appended
-            .hnsw
-            .get_point_indexation()
-            .into_iter()
-            .find(|point| point.get_origin_id() == old.get_origin_id())
-            .expect("retained original point");
-        assert!(
-            std::sync::Arc::ptr_eq(old, &retained),
-            "must reuse old graph nodes"
-        );
-    }
+    assert_point_identities_retained(&appended, &old_points);
     assert!(
         appended
             .matches_vector_index(&current.index)
@@ -126,7 +147,7 @@ fn incremental_append_loaded_graph_preserves_nodes_and_searches_after_reload() {
     );
     // Repeat from a natively loaded, already non-identity row map. A
     // one-shot remapping implementation must not fail on the next delta.
-    let retained_points: Vec<_> = reloaded.hnsw.get_point_indexation().into_iter().collect();
+    let retained_points = record_point_identities(&reloaded);
     let (reloaded, disposition) = reloaded
         .append_from_vector_index(&current.index, &current.index)
         .expect("mapped no-op");
@@ -138,15 +159,7 @@ fn incremental_append_loaded_graph_preserves_nodes_and_searches_after_reload() {
         .append_from_vector_index(&current.index, &next.index)
         .expect("second mapped append");
     assert_eq!(disposition, HnswAppendDisposition::Appended { inserted: 1 });
-    for point in retained_points {
-        assert!(
-            next_graph
-                .hnsw
-                .get_point_indexation()
-                .into_iter()
-                .any(|p| std::sync::Arc::ptr_eq(&point, &p))
-        );
-    }
+    assert_point_identities_retained(&next_graph, &retained_points);
     next_graph.save(&ann_path).expect("save second append");
     let (next_loaded, disposition) =
         HnswIndex::load_with_disposition(&ann_path, &next.index).expect("load second append");
@@ -205,7 +218,7 @@ fn incremental_append_refuses_changes_and_preserves_prior_graph() {
         let (loaded, disposition) =
             HnswIndex::load_with_disposition(&ann_path, &prior.index).expect("load original graph");
         assert_eq!(disposition, HnswLoadDisposition::Native);
-        let old_points: Vec<_> = loaded.hnsw.get_point_indexation().into_iter().collect();
+        let old_points = record_point_identities(&loaded);
         let (unchanged, disposition) = loaded
             .append_from_vector_index(&prior.index, &current.index)
             .expect("refuse delta");
@@ -234,15 +247,7 @@ fn incremental_append_refuses_changes_and_preserves_prior_graph() {
                 .expect("current rejected")
         );
         assert_eq!(unchanged.hnsw.get_nb_point(), rows.len());
-        for old in &old_points {
-            assert!(
-                unchanged
-                    .hnsw
-                    .get_point_indexation()
-                    .into_iter()
-                    .any(|p| std::sync::Arc::ptr_eq(old, &p))
-            );
-        }
+        assert_point_identities_retained(&unchanged, &old_points);
         assert_eq!(
             std::fs::read(&ann_path).expect("unchanged metadata"),
             persisted
