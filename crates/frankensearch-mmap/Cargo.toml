@@ -5,6 +5,7 @@ description = "Shared immutable file-mapping facade for frankensearch"
 edition.workspace = true
 license-file.workspace = true
 repository.workspace = true
+readme = "README.md"
 rust-version.workspace = true
 
 [dependencies]

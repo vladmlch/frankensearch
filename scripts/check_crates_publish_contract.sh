@@ -13,12 +13,12 @@ SOURCE_SHA_OVERRIDE=""
 ALLOW_DIRTY=false
 SCHEMA_VERSION="frankensearch-crates-publish-plan-v1"
 CENSUS_SCHEMA_VERSION="frankensearch-crates-registry-census-v1"
-# Audited dependency universe (bd-rnb6l). Both families come from crates.io
-# only; bump these literals deliberately, together with the lockfile, the
-# fresh-process contract pin in frankensearch-embed, and docs/planning/UPGRADE_LOG.md.
+# Audited dependency universe (bd-rnb6l). Keep exactly one registry Asupersync
+# identity. This decomposed workspace no longer ships FrankenSQLite; the
+# historical versions below are used solely as negative self-test fixtures.
 AUDITED_ASUPERSYNC_VERSION="0.5.0"
-AUDITED_FSQLITE_FAMILY_VERSION="0.4.7"
-AUDITED_FSQLITE_PAGER_VERSION="0.4.7"
+HISTORICAL_FSQLITE_FAMILY_VERSION="0.4.7"
+HISTORICAL_FSQLITE_PAGER_VERSION="0.4.7"
 USER_AGENT="frankensearch-publish-contract/1.0 (https://github.com/Dicklesworthstone/frankensearch)"
 
 usage() {
@@ -208,12 +208,12 @@ run_source_cleanliness_self_test() {
   ' "$untracked_receipt" >/dev/null
 }
 
-# Positive dependency-universe lockfile: one registry Asupersync identity plus
-# a four-member fsqlite family, including the independently qualified pager.
+# Positive lockfile fixture: one registry Asupersync identity, no fsqlite.
+# An explicit third argument injects historical fsqlite for negative tests.
 write_registry_universe_lock() {
   local fixture_asupersync="${2:-$AUDITED_ASUPERSYNC_VERSION}"
-  local fixture_fsqlite="${3:-$AUDITED_FSQLITE_FAMILY_VERSION}"
-  local fixture_pager="${4:-$AUDITED_FSQLITE_PAGER_VERSION}"
+  local fixture_fsqlite="${3:-$HISTORICAL_FSQLITE_FAMILY_VERSION}"
+  local fixture_pager="${4:-$HISTORICAL_FSQLITE_PAGER_VERSION}"
   local fixture_pager_source="${5:-registry+https://github.com/rust-lang/crates.io-index}"
   printf '%s\n' \
     'version = 4' \
@@ -221,7 +221,9 @@ write_registry_universe_lock() {
     '[[package]]' \
     'name = "asupersync"' \
     "version = \"${fixture_asupersync}\"" \
-    'source = "registry+https://github.com/rust-lang/crates.io-index"' \
+    'source = "registry+https://github.com/rust-lang/crates.io-index"' >"$1"
+  [[ $# -ge 3 ]] || return 0
+  printf '%s\n' \
     '' \
     '[[package]]' \
     'name = "fsqlite"' \
@@ -241,7 +243,7 @@ write_registry_universe_lock() {
     '[[package]]' \
     'name = "fsqlite-pager"' \
     "version = \"${fixture_pager}\"" \
-    "source = \"${fixture_pager_source}\"" >"$1"
+    "source = \"${fixture_pager_source}\"" >>"$1"
 }
 
 run_self_test() {
@@ -275,8 +277,7 @@ run_self_test() {
   cp "$script_path" "${source_root}/scripts/check_crates_publish_contract.sh"
   script_path="${source_root}/scripts/check_crates_publish_contract.sh"
   printf '*.ignored\n' >"${source_root}/.gitignore"
-  # Registry universe: no [patch] block at all, one Asupersync identity and
-  # a whole fsqlite family at the audited versions.
+  # Registry universe: no [patch] block, one Asupersync identity, no fsqlite.
   printf '%s\n' \
     '[workspace]' \
     'members = []' >"${source_root}/Cargo.toml"
@@ -362,7 +363,7 @@ run_self_test() {
         license: "MIT",
         license_file: null,
         repository: "https://example.invalid/repo",
-        readme: null,
+        readme: "README.md",
         dependencies: []
       }
     ]
@@ -431,7 +432,7 @@ run_self_test() {
   done
 
   jq --arg root "$temp_dir" '
-    (.packages[] | select(.name == "frankensearch-quill") | .readme) = null
+    (.packages[] | select(.name == "frankensearch-quill" or .name == "frankensearch-mmap") | .readme) = null
     | (.packages[] | select(.name == "frankensearch-quill") | .dependencies[] | select(.name == "frankensearch-core") | .req) = "^9.9.9"
     | (.packages[] | select(.name == "frankensearch-quill") | .dependencies) += [
         {
@@ -488,7 +489,7 @@ run_self_test() {
   fi
 
   jq -e '
-    [.blockers[] | select(.code == "PACKAGE_README_MISSING") | .package] == ["frankensearch-quill"]
+    ([.blockers[] | select(.code == "PACKAGE_README_MISSING") | .package] | sort) == ["frankensearch-mmap", "frankensearch-quill"]
     and ([.blockers[].code] | index("DEPENDENCY_GIT_VERSION_REQUIRED")) != null
     and ([.blockers[].code] | index("DEPENDENCY_GIT_REGISTRY_NAME_UNPROVEN")) != null
     and ([.blockers[] | select(.code == "DEPENDENCY_GIT_REGISTRY_NAME_UNPROVEN") | .dependency] | index("git-versioned-engine")) != null
@@ -639,7 +640,7 @@ run_self_test() {
   # The immediately preceding audited versions remain invalid for this
   # candidate, even with coherent registry sources and no duplicate packages.
   local prior_family prior_receipt prior_code
-  for prior_family in asupersync fsqlite family-previous family-0.4.4 pager-old pager-previous pager-unreviewed; do
+  for prior_family in asupersync fsqlite family-previous family-0.4.4 family-formerly-audited pager-old pager-previous pager-unreviewed; do
     prior_receipt="${temp_dir}/receipt-prior-${prior_family}.json"
     if [[ "$prior_family" == "asupersync" ]]; then
       write_registry_universe_lock "${source_root}/Cargo.lock" "0.4.10"
@@ -650,11 +651,14 @@ run_self_test() {
     elif [[ "$prior_family" == "family-0.4.4" ]]; then
       write_registry_universe_lock "${source_root}/Cargo.lock" "$AUDITED_ASUPERSYNC_VERSION" "0.4.4" "0.4.4"
       prior_code="DEPENDENCY_UNIVERSE_FSQLITE_LOCK_SOURCE_INVALID"
+    elif [[ "$prior_family" == "family-formerly-audited" ]]; then
+      write_registry_universe_lock "${source_root}/Cargo.lock" "$AUDITED_ASUPERSYNC_VERSION" "$HISTORICAL_FSQLITE_FAMILY_VERSION" "$HISTORICAL_FSQLITE_PAGER_VERSION"
+      prior_code="DEPENDENCY_UNIVERSE_FSQLITE_LOCK_SOURCE_INVALID"
     elif [[ "$prior_family" == pager-* ]]; then
       local rejected_pager="0.4.0"
       [[ "$prior_family" != "pager-previous" ]] || rejected_pager="0.4.3"
       [[ "$prior_family" != "pager-unreviewed" ]] || rejected_pager="0.4.8"
-      write_registry_universe_lock "${source_root}/Cargo.lock" "$AUDITED_ASUPERSYNC_VERSION" "$AUDITED_FSQLITE_FAMILY_VERSION" "$rejected_pager"
+      write_registry_universe_lock "${source_root}/Cargo.lock" "$AUDITED_ASUPERSYNC_VERSION" "$HISTORICAL_FSQLITE_FAMILY_VERSION" "$rejected_pager"
       prior_code="DEPENDENCY_UNIVERSE_FSQLITE_LOCK_SOURCE_INVALID"
     else
       write_registry_universe_lock "${source_root}/Cargo.lock" "$AUDITED_ASUPERSYNC_VERSION" "0.3.18"
@@ -679,12 +683,7 @@ run_self_test() {
     '[[package]]' \
     'name = "asupersync"' \
     "version = \"${AUDITED_ASUPERSYNC_VERSION}\"" \
-    'source = "registry+https://example.invalid/index"' \
-    '' \
-    '[[package]]' \
-    'name = "fsqlite"' \
-    "version = \"${AUDITED_FSQLITE_FAMILY_VERSION}\"" \
-    'source = "registry+https://github.com/rust-lang/crates.io-index"' >"${source_root}/Cargo.lock"
+    'source = "registry+https://example.invalid/index"' >"${source_root}/Cargo.lock"
 
   if bash "$script_path" \
     --mode gate \
@@ -729,10 +728,10 @@ run_self_test() {
     .blocker_codes == ["DEPENDENCY_UNIVERSE_ASUPERSYNC_LOCK_IDENTITY_INVALID"]
   ' "$duplicate_asupersync_receipt" >/dev/null
 
-  # ── Rule 3: fsqlite family source and coherence ─────────────────────────
+  # ── Rule 3: no FrankenSQLite package in the lockfile ──────────────────
 
   # one member sourced from git
-  write_registry_universe_lock "${source_root}/Cargo.lock" "$AUDITED_ASUPERSYNC_VERSION" "$AUDITED_FSQLITE_FAMILY_VERSION" "$AUDITED_FSQLITE_PAGER_VERSION" \
+  write_registry_universe_lock "${source_root}/Cargo.lock" "$AUDITED_ASUPERSYNC_VERSION" "$HISTORICAL_FSQLITE_FAMILY_VERSION" "$HISTORICAL_FSQLITE_PAGER_VERSION" \
     'git+https://github.com/Dicklesworthstone/frankensqlite?rev=0000000000000000000000000000000000000000#0000000000000000000000000000000000000000'
 
   if bash "$script_path" \
@@ -753,7 +752,7 @@ run_self_test() {
     and (.blockers[0].message | contains("fsqlite-pager@"))
   ' "$invalid_fsqlite_source_receipt" >/dev/null
 
-  # mixed family: every member from the registry, one left on an older version
+  # An isolated previously resolved member is also forbidden, even on crates.io.
   write_registry_universe_lock "${source_root}/Cargo.lock"
   printf '%s\n' \
     '' \
@@ -858,9 +857,7 @@ add_blocker() {
 
 validate_dependency_universe_lock() {
   local asupersync_identity_csv fsqlite_patch_csv fsqlite_lock_csv
-  local fsqlite_lock_entry fsqlite_package fsqlite_version fsqlite_source
-  local -a asupersync_identities fsqlite_patch_entries fsqlite_lock_entries invalid_fsqlite_entries
-  invalid_fsqlite_entries=()
+  local -a asupersync_identities fsqlite_patch_entries fsqlite_lock_entries
   local registry_source="registry+https://github.com/rust-lang/crates.io-index"
   local expected_asupersync="asupersync@${AUDITED_ASUPERSYNC_VERSION}|${registry_source}"
 
@@ -909,8 +906,8 @@ validate_dependency_universe_lock() {
 
   # Rule 2: no FrankenSQLite entry may be patched, under any registry key,
   # whether the alias or the `package` rename names an fsqlite* crate. The
-  # published family is the only audited source; a patch (git, path, or
-  # registry) re-opens the dependency-smuggling hole the cutover closed.
+  # workspace no longer resolves FrankenSQLite. Do not admit patches that
+  # silently reintroduce it under another package alias.
   # A manifest that cannot be parsed fails closed.
   mapfile -t fsqlite_patch_entries < <(
     python3 - "${ROOT_DIR}/Cargo.toml" <<'PY' | LC_ALL=C sort -u
@@ -952,14 +949,12 @@ PY
       "" \
       "fsqlite" \
       "bd-rnb6l" \
-      "Cargo.toml must not patch any fsqlite* crate; the audited source is the published crates.io family at ${AUDITED_FSQLITE_FAMILY_VERSION}. Found: ${fsqlite_patch_csv}." \
-      "Remove the fsqlite* entries from [patch.*] and regenerate Cargo.lock from the registry."
+      "Cargo.toml must not patch any fsqlite* crate. Found: ${fsqlite_patch_csv}." \
+      "Remove the fsqlite* entries from [patch.*] and regenerate Cargo.lock."
   fi
 
-  # Rule 3: registry-only audited versions. The candidate deliberately advances
-  # the whole published family to 0.4.7 (UPGRADE_LOG 2026-10-03). This exact
-  # identity check does not waive combined dependency, platform, or
-  # release-artifact qualification.
+  # Rule 3: this workspace must resolve no FrankenSQLite packages. Reject
+  # every package identity, including historically qualified registry versions.
   mapfile -t fsqlite_lock_entries < <(
     awk '
       BEGIN { RS = ""; FS = "\\n" }
@@ -983,35 +978,20 @@ PY
           }
         }
         if (name ~ /^fsqlite/) {
-          printf "%s|%s|%s\n", name, version, source
+          printf "%s@%s|%s\n", name, version, (source == "" ? "<no-source>" : source)
         }
       }
     ' "$LOCKFILE"
   )
-  for fsqlite_lock_entry in "${fsqlite_lock_entries[@]}"; do
-    fsqlite_package="${fsqlite_lock_entry%%|*}"
-    fsqlite_version="${fsqlite_lock_entry#*|}"
-    fsqlite_version="${fsqlite_version%%|*}"
-    fsqlite_source="${fsqlite_lock_entry##*|}"
-    local expected_fsqlite_version="$AUDITED_FSQLITE_FAMILY_VERSION"
-    if [[ "$fsqlite_package" == "fsqlite-pager" ]]; then
-      expected_fsqlite_version="$AUDITED_FSQLITE_PAGER_VERSION"
-    fi
-    if [[ "$fsqlite_source" != "$registry_source" ]] \
-      || [[ "$fsqlite_version" != "$expected_fsqlite_version" ]]; then
-      invalid_fsqlite_entries+=("${fsqlite_package}@${fsqlite_version}|${fsqlite_source:-<no-source>}")
-    fi
-  done
-  if (( ${#fsqlite_lock_entries[@]} == 0 )) \
-    || (( ${#invalid_fsqlite_entries[@]} > 0 )); then
-    fsqlite_lock_csv="$(IFS=,; printf '%s' "${invalid_fsqlite_entries[*]:-<none>}")"
+  if (( ${#fsqlite_lock_entries[@]} > 0 )); then
+    fsqlite_lock_csv="$(IFS=,; printf '%s' "${fsqlite_lock_entries[*]}")"
     add_blocker \
       "DEPENDENCY_UNIVERSE_FSQLITE_LOCK_SOURCE_INVALID" \
       "" \
       "fsqlite" \
       "bd-rnb6l" \
-      "Cargo.lock must resolve fsqlite-pager at ${AUDITED_FSQLITE_PAGER_VERSION} and every other fsqlite* package at ${AUDITED_FSQLITE_FAMILY_VERSION}, all from ${registry_source}; invalid entries: ${fsqlite_lock_csv}." \
-      "Restore the audited per-package registry versions; change these pins only with dependency qualification evidence."
+      "Cargo.lock must not resolve any fsqlite* package. Found: ${fsqlite_lock_csv}." \
+      "Remove FrankenSQLite dependencies and regenerate Cargo.lock."
   fi
 }
 
@@ -1262,7 +1242,7 @@ for package_name in "${SEQUENCE[@]}"; do
       "Package '$package_name' has no repository URL." \
       "Add package.repository before publication."
   fi
-  if [[ -z "$readme" && "$package_name" != "frankensearch-mmap" ]]; then
+  if [[ -z "$readme" ]]; then
     add_blocker \
       "PACKAGE_README_MISSING" \
       "$package_name" \
