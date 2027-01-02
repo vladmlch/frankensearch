@@ -9,6 +9,7 @@ use frankensearch_core::{SearchError, SearchResult};
 use half::f16;
 use tracing::debug;
 
+use crate::simd::clamp_finite_f32_for_f16;
 use crate::wal::{self, CompactionStats};
 
 #[cfg(unix)]
@@ -387,14 +388,25 @@ impl VectorIndex {
             })?;
         }
 
+        let quantization = self.quantization();
         let mut wal_entries: Vec<wal::WalEntry> = Vec::with_capacity(entries.len());
         let mut seen = std::collections::HashSet::new();
         for (doc_id, embedding) in entries.iter().rev() {
             if seen.insert(doc_id) {
+                // Serve the same values from the resident WAL that its durable
+                // representation reloads. F32 retains input precision; F16
+                // rounds representable values and saturates finite overflow.
+                let resident = match quantization {
+                    Quantization::F16 => embedding
+                        .iter()
+                        .map(|&v| f16::from_f32(clamp_finite_f32_for_f16(v)).to_f32())
+                        .collect(),
+                    Quantization::F32 => embedding.clone(),
+                };
                 wal_entries.push(wal::WalEntry {
                     doc_id: doc_id.clone(),
                     doc_id_hash: fnv1a_hash(doc_id.as_bytes()),
-                    embedding: embedding.clone(),
+                    embedding: resident,
                 });
             }
         }

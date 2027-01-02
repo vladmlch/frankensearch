@@ -32,15 +32,16 @@ pub use self::dot_float::{
 pub use self::dot_int8::{
     dot_i8_i8, dot_i8_i8_generic, dot_i8_i8_maddubs, dot_i8x4_i8_maddubs, maddubs_query_bias,
 };
+pub(crate) use self::quantize_pack::{
+    clamp_finite_f32_for_f16, pack_f16_le_bytes_to_4bit_with_max_abs,
+    quantize_f16_le_bytes_to_i8_with_max_abs,
+};
 pub use self::quantize_pack::{
     encode_f32_to_f16_extend, encode_f32_to_f16_extend_generic, pack_f16_le_bytes_to_4bit,
     pack_f16_le_bytes_to_4bit_explicit_round, pack_f16_le_bytes_to_4bit_generic,
     pack_f16_le_bytes_to_4bit_scalar_pack, pack_f16_slab_to_4bit, pack_f16_slab_to_4bit_generic,
     quantize_f16_le_bytes_to_i8, quantize_f16_le_bytes_to_i8_generic, quantize_f16_slab_to_i8,
     quantize_f16_slab_to_i8_generic,
-};
-pub(crate) use self::quantize_pack::{
-    pack_f16_le_bytes_to_4bit_with_max_abs, quantize_f16_le_bytes_to_i8_with_max_abs,
 };
 
 #[cfg(all(test, target_arch = "x86_64"))]

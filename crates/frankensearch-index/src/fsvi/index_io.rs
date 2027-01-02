@@ -778,6 +778,7 @@ impl VectorIndex {
     /// main slab yet; any full rebuild that merges "the previous index"
     /// must include them or it silently drops durable writes. The resident
     /// set is already deduplicated (last write wins per doc ID).
+    /// Values match the decoded durable storage precision.
     pub fn wal_records(&self) -> impl Iterator<Item = (&str, &[f32])> {
         self.wal_entries
             .iter()

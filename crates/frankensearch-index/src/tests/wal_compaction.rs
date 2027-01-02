@@ -894,6 +894,98 @@ fn wal_survives_reopen() {
 }
 
 #[test]
+fn wal_finite_overflow_and_precision_match_full_build_before_and_after_compaction() {
+    fn wal_values(index: &VectorIndex) -> std::collections::BTreeMap<String, Vec<f32>> {
+        index
+            .wal_records()
+            .map(|(doc_id, vector)| (doc_id.to_owned(), vector.to_vec()))
+            .collect()
+    }
+
+    fn hit_ids(index: &VectorIndex) -> Vec<String> {
+        index
+            .search_top_k(&[1.0, -1.0, 0.0, 0.0], 3, None)
+            .expect("search same logical data")
+            .into_iter()
+            .map(|hit| {
+                assert!(hit.score.is_finite(), "all test scores must be finite");
+                hit.doc_id
+            })
+            .collect()
+    }
+
+    let fixture = tempfile::tempdir().expect("unique WAL fixture");
+    let base = [0.0, 0.0, 1.0, 0.0];
+    let entries = [
+        ("large".to_owned(), vec![100_000.0, -100_000.0, 1.25, -2.5]),
+        ("ordinary".to_owned(), vec![0.1, -0.5, 0.125, 3.0]),
+    ];
+
+    for quantization in [Quantization::F16, Quantization::F32] {
+        let path = fixture.path().join(format!("wal-{quantization:?}.fsvi"));
+        let fresh_path = fixture.path().join(format!("fresh-{quantization:?}.fsvi"));
+        let mut writer =
+            VectorIndex::create_with_revision(&path, "test", "", 4, quantization).expect("writer");
+        writer.write_record("base", &base).expect("write base");
+        writer.finish().expect("finish base");
+        let mut fresh_writer =
+            VectorIndex::create_with_revision(&fresh_path, "test", "", 4, quantization)
+                .expect("full index writer");
+        fresh_writer
+            .write_record("base", &base)
+            .expect("write full base");
+        for (doc_id, embedding) in &entries {
+            fresh_writer
+                .write_record(doc_id, embedding)
+                .expect("full rebuild row");
+        }
+        fresh_writer.finish().expect("finish full build");
+        let fresh = VectorIndex::open(&fresh_path).expect("open full build");
+
+        let expected = if quantization == Quantization::F16 {
+            std::collections::BTreeMap::from([
+                ("large".to_owned(), vec![65_504.0, -65_504.0, 1.25, -2.5]),
+                ("ordinary".to_owned(), vec![0.099_975_586, -0.5, 0.125, 3.0]),
+            ])
+        } else {
+            entries.clone().into_iter().collect()
+        };
+
+        let mut resident = VectorIndex::open(&path).expect("open base");
+        resident
+            .append_batch(&entries)
+            .expect("append two finite vectors");
+        assert_eq!(wal_values(&resident), expected, "resident {quantization:?}");
+        assert_eq!(hit_ids(&resident), hit_ids(&fresh));
+        drop(resident);
+
+        let mut reopened = VectorIndex::open(&path).expect("reopen durable WAL");
+        assert_eq!(wal_values(&reopened), expected, "durable {quantization:?}");
+        assert_eq!(hit_ids(&reopened), hit_ids(&fresh));
+        reopened.compact().expect("compact finite WAL");
+        assert_eq!(reopened.wal_record_count(), 0);
+        drop(reopened);
+
+        let compacted = VectorIndex::open(&path).expect("reopen compacted index");
+        for (doc_id, vector) in &expected {
+            let hash = crate::fnv1a_hash(doc_id.as_bytes());
+            let full_row = fresh.find_index_by_doc_hash(hash).expect("full row");
+            let compacted_row = compacted
+                .find_index_by_doc_hash(hash)
+                .expect("compacted row");
+            assert_eq!(fresh.vector_at_f32(full_row).expect("full vector"), *vector);
+            assert_eq!(
+                compacted
+                    .vector_at_f32(compacted_row)
+                    .expect("compacted vector"),
+                *vector
+            );
+        }
+        assert_eq!(hit_ids(&compacted), hit_ids(&fresh));
+    }
+}
+
+#[test]
 fn append_dimension_mismatch_rejected() {
     let path = temp_index_path("wal-dim-mismatch");
     let dim = 4;

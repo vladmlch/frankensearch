@@ -6,6 +6,7 @@ use frankensearch_core::{SearchError, SearchResult};
 use half::f16;
 use tracing::{debug, warn};
 
+use crate::simd::clamp_finite_f32_for_f16;
 use crate::{FsviAdmissionError, Quantization, snapshot_parent_or_current};
 
 use super::{
@@ -27,10 +28,7 @@ struct LegacyWalHeader {
 
 impl LegacyWalHeader {
     const fn retired_by(&self, main: u8) -> bool {
-        self.generation != 0
-            && self.generation == main
-            && self.dimension != 0
-            && self.reserved_zero
+        self.generation != 0 && self.generation == main && self.dimension != 0 && self.reserved_zero
     }
 
     fn check_layout(
@@ -69,7 +67,8 @@ fn open_wal_regular_file(path: &Path, options: &mut OpenOptions) -> std::io::Res
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY);
+        options
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY);
     }
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
@@ -90,7 +89,8 @@ fn locked_wal_file_is_selected(file: &fs::File, path: &Path) -> std::io::Result<
     }
     #[cfg(not(unix))]
     {
-        Ok(opened.size == selected.size && crate::file_identity::is_same_file(path, path).unwrap_or(true))
+        Ok(opened.size == selected.size
+            && crate::file_identity::is_same_file(path, path).unwrap_or(true))
     }
 }
 
@@ -193,7 +193,13 @@ fn read_wal_contents(
         return Ok((Vec::new(), 0, 0));
     };
     file.rewind()?;
-    read_wal_contents_from_file(path, &mut file, expected_dimension, quantization, main_generation)
+    read_wal_contents_from_file(
+        path,
+        &mut file,
+        expected_dimension,
+        quantization,
+        main_generation,
+    )
 }
 
 pub(super) fn read_wal(
@@ -218,7 +224,12 @@ pub(super) fn read_index_wal_noatime(
     quantization: Quantization,
     main_generation: u8,
 ) -> Result<(Vec<WalEntry>, u8, u64), FsviAdmissionError> {
-    read_wal_noatime_impl(path, expected_dimension, quantization, Some(main_generation))
+    read_wal_noatime_impl(
+        path,
+        expected_dimension,
+        quantization,
+        Some(main_generation),
+    )
 }
 
 fn read_wal_noatime_impl(
@@ -927,7 +938,11 @@ fn append_wal_batch_impl(
             // and initialize with a header.
             let file = open_wal_regular_file(
                 wal_path,
-                OpenOptions::new().read(true).write(true).create(true).truncate(false),
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false),
             )?;
             // Before any length is observed or offset resolved: a second
             // appender that reads the end offset concurrently would clobber
@@ -1096,7 +1111,7 @@ pub(super) fn encode_vector(buf: &mut Vec<u8>, embedding: &[f32], quantization: 
     match quantization {
         Quantization::F16 => {
             for &val in embedding {
-                buf.extend_from_slice(&f16::from_f32(val).to_le_bytes());
+                buf.extend_from_slice(&f16::from_f32(clamp_finite_f32_for_f16(val)).to_le_bytes());
             }
         }
         Quantization::F32 => {
