@@ -801,6 +801,55 @@ mod n96_softmax_lane_tests {
         }
     }
 
+    // a250502b selected the byte-identical single-accumulator schedule over
+    // reassociated alternatives. Use the documented serial group producer
+    // here, independently of the unrolled loop and its remainder boundary.
+    #[test]
+    fn softmax_interleaving_preserves_serial_group_bits_for_finite_rows() {
+        for len in [
+            7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 39, 40, 41, 47, 48, 49, 55, 56, 57, 63,
+            64, 65,
+        ] {
+            let input: Vec<f32> = (0..len)
+                .map(|i| f32::from(i16::try_from((i * 13 + 19) % 31).unwrap() - 15) / 7.0)
+                .collect();
+            for scale in [0.176_776_69_f32, 0.75, -0.75] {
+                let pivot = if scale > 0.0 {
+                    input.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+                } else {
+                    input.iter().copied().fold(f32::INFINITY, f32::min)
+                };
+                let mut lane_sums = [0.0_f32; 8];
+                let mut expected = Vec::with_capacity(input.len());
+                let blocks = input.chunks_exact(8);
+                for block in blocks.clone() {
+                    let scaled = std::array::from_fn(|i| (block[i] - pivot) * scale);
+                    let weights = exp_vec8_non_fused(f32x8::new(scaled)).to_array();
+                    for (total, weight) in lane_sums.iter_mut().zip(weights) {
+                        *total += weight;
+                    }
+                    expected.extend(weights);
+                }
+                let mut sum = lane_sums.into_iter().sum::<f32>();
+                for &x in blocks.remainder() {
+                    let weight = scalar_exp_fma((x - pivot) * scale);
+                    sum += weight;
+                    expected.push(weight);
+                }
+                let inverse = 1.0 / sum;
+                let mut actual = input.clone();
+                softmax_row_fused(&mut actual, scale);
+                for (i, (&observed, expected)) in actual.iter().zip(expected).enumerate() {
+                    assert_eq!(
+                        observed.to_bits(),
+                        (expected * inverse).to_bits(),
+                        "serial SIMD-group ordering changed: row length {len}, scale {scale}, lane {i}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn n96_fs_086_softmax_pivot_sign_of_zero_preserves_probabilities() {
         assert_eq!(
