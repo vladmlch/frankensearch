@@ -118,3 +118,48 @@ pub fn build_tokenizer() -> TextAnalyzer {
 pub fn default_tokenizer_for_bench() -> TextAnalyzer {
     build_tokenizer()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_tokenizer_normalizes_words_and_preserves_input_spans() {
+        let input = "… POL-358, CAFÉ 東京42 🦀 İ_Aß …";
+        let expected = [
+            ("POL", "pol"),
+            ("358", "358"),
+            ("CAFÉ", "café"),
+            ("東京42", "東京42"),
+            ("İ", "i\u{307}"),
+            ("Aß", "aß"),
+        ];
+        let mut analyzer = build_tokenizer();
+        {
+            let mut stream = analyzer.token_stream(input);
+            for (position, (source, normalized)) in expected.into_iter().enumerate() {
+                assert!(stream.advance(), "missing token at position {position}");
+                let token = stream.token();
+                assert_eq!(token.position, position);
+                assert_eq!(token.position_length, 1);
+                assert_eq!(token.text, normalized);
+                assert_eq!(
+                    input.get(token.offset_from..token.offset_to),
+                    Some(source),
+                    "UTF-8 offsets must refer to the unnormalized input token"
+                );
+            }
+            assert!(!stream.advance(), "punctuation or emoji became a token");
+        }
+
+        // Reusing the analyzer must not carry a previous token or position.
+        assert!(!analyzer.token_stream("— _ 🦀 .").advance());
+        let mut stream = analyzer.token_stream("  Z9  ");
+        assert!(stream.advance());
+        assert_eq!(
+            (stream.token().position, stream.token().text.as_str()),
+            (0, "z9")
+        );
+        assert!(!stream.advance());
+    }
+}
