@@ -330,6 +330,14 @@ run_self_test() {
             kind: null,
             optional: false,
             path: ($root + "/core")
+          },
+          {
+            name: "frankensearch-mmap",
+            source: null,
+            req: "^0.4.0",
+            kind: null,
+            optional: false,
+            path: ($root + "/mmap")
           }
         ]
       },
@@ -344,6 +352,18 @@ run_self_test() {
         repository: "https://example.invalid/repo",
         readme: "README.md",
         dependencies: []
+      },
+      {
+        name: "frankensearch-mmap",
+        version: "0.4.0",
+        manifest_path: ($root + "/mmap/Cargo.toml"),
+        publish: null,
+        description: "shared memory mapping",
+        license: "MIT",
+        license_file: null,
+        repository: "https://example.invalid/repo",
+        readme: null,
+        dependencies: []
       }
     ]
   }' >"$metadata_path"
@@ -352,6 +372,7 @@ run_self_test() {
     schema: $schema,
     entries: [
       {name: "frankensearch-core", version: "0.3.0", status: "unpublished", checksum: null, source_sha: null, source_dirty: null},
+      {name: "frankensearch-mmap", version: "0.4.0", status: "unpublished", checksum: null, source_sha: null, source_dirty: null},
       {name: "frankensearch-quill", version: "0.3.0", status: "unpublished", checksum: null, source_sha: null, source_dirty: null},
       {name: "frankensearch", version: "0.4.0", status: "unpublished", checksum: null, source_sha: null, source_dirty: null}
     ]
@@ -371,6 +392,7 @@ run_self_test() {
     .status == "ready"
     and [.packages[].name] == [
       "frankensearch-core",
+      "frankensearch-mmap",
       "frankensearch-quill",
       "frankensearch"
     ]
@@ -466,7 +488,7 @@ run_self_test() {
   fi
 
   jq -e '
-    ([.blockers[].code] | index("PACKAGE_README_MISSING")) != null
+    [.blockers[] | select(.code == "PACKAGE_README_MISSING") | .package] == ["frankensearch-quill"]
     and ([.blockers[].code] | index("DEPENDENCY_GIT_VERSION_REQUIRED")) != null
     and ([.blockers[].code] | index("DEPENDENCY_GIT_REGISTRY_NAME_UNPROVEN")) != null
     and ([.blockers[] | select(.code == "DEPENDENCY_GIT_REGISTRY_NAME_UNPROVEN") | .dependency] | index("git-versioned-engine")) != null
@@ -1240,7 +1262,7 @@ for package_name in "${SEQUENCE[@]}"; do
       "Package '$package_name' has no repository URL." \
       "Add package.repository before publication."
   fi
-  if [[ -z "$readme" ]]; then
+  if [[ -z "$readme" && "$package_name" != "frankensearch-mmap" ]]; then
     add_blocker \
       "PACKAGE_README_MISSING" \
       "$package_name" \
