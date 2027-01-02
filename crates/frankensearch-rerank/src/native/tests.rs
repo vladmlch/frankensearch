@@ -1113,3 +1113,54 @@ fn exact_int8_dot_linear_paired_cost_control() {
             }
         });
 }
+
+#[test]
+fn classifier_logits_empty_and_extreme_finite_boundaries() {
+    super::model::validate_finite_logits(&[], 0).expect("empty logits match expected 0");
+    let err_empty = super::model::validate_finite_logits(&[], 1)
+        .expect_err("empty logits must fail when expected > 0");
+    assert!(matches!(err_empty, SearchError::RerankFailed { .. }));
+
+    let err_overlong = super::model::validate_finite_logits(&[0.0, 1.0, 2.0], 2)
+        .expect_err("over-long logits must fail exact shape validation");
+    assert!(matches!(err_overlong, SearchError::RerankFailed { .. }));
+
+    let extremes = [-0.0_f32, 0.0, f32::MIN_POSITIVE, -f32::MIN_POSITIVE, f32::MAX, f32::MIN];
+    super::model::validate_finite_logits(&extremes, extremes.len())
+        .expect("all extreme finite logits pass validation");
+}
+
+#[test]
+fn non_fused_exp_preserves_signed_zero_and_softmax_boundary_bits() {
+    let lanes = [
+        -0.0_f32,
+        0.0_f32,
+        -87.33655_f32,
+        -88.72284_f32,
+        -103.97208_f32,
+        -104.0_f32,
+        f32::NEG_INFINITY,
+        -1.0_f32,
+    ];
+    let vec_out = exp_vec8_non_fused(f32x8::from(lanes)).to_array();
+    for (idx, (&x, &got)) in lanes.iter().zip(vec_out.iter()).enumerate() {
+        let want = scalar_exp_fma(x);
+        if x == 0.0 || !want.is_finite() || want == 0.0 {
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "lane {idx} x={x:?}: got_bits={:#010x} want_bits={:#010x}",
+                got.to_bits(),
+                want.to_bits()
+            );
+        } else {
+            let ulp = got.to_bits().abs_diff(want.to_bits());
+            assert!(
+                got.is_finite() && got.is_sign_positive() == want.is_sign_positive() && ulp <= 2,
+                "lane {idx} x={x:?}: got_bits={:#010x} want_bits={:#010x} ulp={ulp}",
+                got.to_bits(),
+                want.to_bits()
+            );
+        }
+    }
+}

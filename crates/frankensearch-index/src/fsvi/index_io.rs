@@ -1025,7 +1025,13 @@ impl VectorIndex {
                 }
                 reserve_f16_destination(destination, dimension)?;
                 for chunk in self.data[start..end].as_chunks::<4>().0 {
-                    destination.push(f16::from_f32(f32::from_le_bytes(*chunk)));
+                    let val = f32::from_le_bytes(*chunk);
+                    let safe_val = if val.is_finite() {
+                        val.clamp(-65_504.0, 65_504.0)
+                    } else {
+                        val
+                    };
+                    destination.push(f16::from_f32(safe_val));
                 }
             }
         }
@@ -1083,7 +1089,14 @@ impl VectorIndex {
                             entry
                                 .embedding
                                 .iter()
-                                .map(|&v| half::f16::from_f32(v))
+                                .map(|&v| {
+                                    let safe_v = if v.is_finite() {
+                                        v.clamp(-65_504.0, 65_504.0)
+                                    } else {
+                                        v
+                                    };
+                                    half::f16::from_f32(safe_v)
+                                })
                                 .collect(),
                         );
                     }

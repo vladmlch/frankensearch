@@ -24,7 +24,7 @@ use super::topology::{ann_topology_error, validate_hnsw_topology};
 use super::types::{
     HNSW_GENERATION_RECEIPT_VERSION, HNSW_META_FORMAT_CURRENT, HnswAppendDisposition, HnswConfig,
     HnswGenerationReceipt, HnswIndex, HnswLoadDisposition, HnswMeta, HnswMetadataPublisher,
-    HnswSourceIdentityV1,
+    HnswSourceIdentityV1, OwnedHnswIo,
 };
 
 impl HnswIndex {
@@ -431,27 +431,30 @@ impl HnswIndex {
 
         // `HnswIo::load_hnsw` returns an `Hnsw` borrowed from the `HnswIo`
         // (`'a: 'b`), so to store it in the `'static` field we must keep the
-        // `HnswIo` alive for the program. Load with `ReloadOptions::new(true)`
-        // so the immutable `.hnsw.data` sidecar's vector payload stays
-        // file-backed (read-only mmap) instead of being copied into a second
-        // owned per-point heap: at multi-million-vector scale the owned copy
-        // alone is gigabytes per cold process. Graph topology is still parsed
-        // into owned state and attested below, and every admission check
-        // (receipt, locality, doc-id/fingerprint binding) runs before the map
-        // is created. Leaking the reloader (rather than a self-referential
-        // struct or unsafe lifetime transmute) is the simplest sound way to
-        // obtain a `'static` graph, keeps the mmap alive for exactly the graph
-        // lifetime, and happens about once per process.
-        let native_io: &'static mut HnswIo = Box::leak(Box::new(HnswIo::new_with_options(
+        // `HnswIo` alive for at least the lifetime of `hnsw`. Load with
+        // `ReloadOptions::new(true)` so the immutable `.hnsw.data` sidecar's
+        // vector payload stays file-backed (read-only mmap) instead of being
+        // copied into a second owned per-point heap. Wrapping `HnswIo` in
+        // `OwnedHnswIo` (instead of `Box::leak`) ensures every error/panic/
+        // validation-failure exit reclaims the loader immediately, and storing
+        // it strictly *after* `hnsw` inside `HnswIndex` ensures dropping the
+        // index during reload/compaction drops `hnsw` first and then frees
+        // `HnswIo` and its mmap.
+        let mut native_io_owner = OwnedHnswIo::new(HnswIo::new_with_options(
             &sidecar_parent,
             &basename,
             ReloadOptions::new(true),
-        )));
+        ));
+        // SAFETY: On every early return below, `hnsw` (if created) is dropped
+        // before `native_io_owner` (LIFO local drop order). On `Some(Self)`,
+        // `_native_io` is declared strictly after `hnsw`, so `hnsw` is always
+        // dropped before `OwnedHnswIo::drop` runs.
+        #[allow(unsafe_code)]
+        let native_io: &'static mut HnswIo = unsafe { native_io_owner.as_static_mut() };
         let hnsw = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            // Moving the leaked mutable reference into a closure-local binding
-            // makes this closure `FnOnce` and lets the parser's returned graph
-            // carry the same `'static` lifetime as its deliberately leaked
-            // owner.
+            // Moving the mutable reference into a closure-local binding makes
+            // this closure `FnOnce` and lets the parser's returned graph carry
+            // the same `'static` lifetime as `native_io_owner`.
             let native_io = native_io;
             native_io.load_hnsw::<'static, 'static, f32, DistDot>()
         })) {
@@ -500,6 +503,7 @@ impl HnswIndex {
             config: meta.config,
             vector_fingerprint: meta.vector_fingerprint,
             source_identity: meta.source_identity.clone(),
+            _native_io: native_io_owner,
         })
     }
 

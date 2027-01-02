@@ -823,7 +823,12 @@ impl VectorIndex {
                                     // Slow path: encode
                                     let entry = &self.wal_entries[*idx];
                                     for &val in &entry.embedding {
-                                        writer.write_all(&f16::from_f32(val).to_le_bytes())?;
+                                        let safe_val = if val.is_finite() {
+                                            val.clamp(-65_504.0, 65_504.0)
+                                        } else {
+                                            val
+                                        };
+                                        writer.write_all(&f16::from_f32(safe_val).to_le_bytes())?;
                                     }
                                 }
                             }
