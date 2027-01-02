@@ -47,3 +47,38 @@ pub(super) fn refresh_identity_header_crc(bytes: &mut [u8; IDENTITY_BOUND_WAL_HE
     let crc = crc32_of(&bytes[..IDENTITY_BOUND_WAL_CRC_OFFSET]);
     bytes[IDENTITY_BOUND_WAL_CRC_OFFSET..].copy_from_slice(&crc.to_le_bytes());
 }
+
+#[test]
+fn wal_f16_codec_saturates_finite_overflow_but_retains_non_finite_encodings() {
+    let source = [
+        100_000.0,
+        -100_000.0,
+        1.25,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    let mut encoded = Vec::new();
+    io::encode_vector(&mut encoded, &source, Quantization::F16);
+    let decoded: Vec<_> = encoded
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&bytes| half::f16::from_le_bytes(bytes).to_f32())
+        .collect();
+    assert_eq!(
+        &decoded[..5],
+        &[65_504.0, -65_504.0, 1.25, f32::INFINITY, f32::NEG_INFINITY]
+    );
+    assert!(decoded[5].is_nan());
+
+    encoded.clear();
+    io::encode_vector(&mut encoded, &source, Quantization::F32);
+    let bits: Vec<_> = encoded
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&bytes| u32::from_le_bytes(bytes))
+        .collect();
+    assert_eq!(bits, source.map(f32::to_bits));
+}
