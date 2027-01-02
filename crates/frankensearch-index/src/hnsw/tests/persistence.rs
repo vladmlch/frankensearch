@@ -43,6 +43,78 @@ fn persistence_round_trip() {
     assert!((hits[0].score - 1.0).abs() < 1e-5);
 }
 
+// Linux exposes the mmap lifetime directly for this isolated data sidecar.
+#[cfg(target_os = "linux")]
+#[test]
+fn native_hnsw_data_sidecar_unmaps_after_drop_and_can_reopen() {
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = tempfile::tempdir().expect("create isolated native HNSW fixture");
+    let fsvi_path = fixture.path().join("source.fsvi");
+    let metadata_path = fixture.path().join("fixture.hnsw");
+    let vectors: Vec<Vec<f32>> = (0..32).map(|i| normalized_vector(i, 16)).collect();
+    let source = write_index(&fsvi_path, &vectors).expect("write vector source");
+    HnswIndex::build_from_vector_index(&source, HnswConfig::default())
+        .expect("build native HNSW")
+        .save(&metadata_path)
+        .expect("save native HNSW");
+
+    let manifest: HnswMeta =
+        serde_json::from_slice(&std::fs::read(&metadata_path).expect("load HNSW manifest"))
+            .expect("decode HNSW manifest");
+    let generation = manifest.sidecar_generation.expect("native generation");
+    let basename = manifest.sidecar_basename.expect("native basename");
+    let data_path = fixture
+        .path()
+        .join(generation)
+        .join(format!("{basename}.hnsw.data"));
+    let data = std::fs::metadata(&data_path).expect("stat native data sidecar");
+    let target_major = rustix::fs::major(data.dev());
+    let target_minor = rustix::fs::minor(data.dev());
+    let target_inode = data.ino();
+
+    // Device and inode identify this unique fixture even with concurrent
+    // tests, symlinked temp directories, or whitespace in the path.
+    let sidecar_is_mapped = || {
+        let maps =
+            std::fs::read("/proc/self/maps").expect("read mapping table for the test process");
+        String::from_utf8_lossy(&maps).lines().any(|line| {
+            let mut fields = line.split_ascii_whitespace().skip(3);
+            let Some((major, minor)) = fields.next().and_then(|dev| dev.split_once(':')) else {
+                return false;
+            };
+            u32::from_str_radix(major, 16).ok() == Some(target_major)
+                && u32::from_str_radix(minor, 16).ok() == Some(target_minor)
+                && fields.next().and_then(|inode| inode.parse::<u64>().ok()) == Some(target_inode)
+        })
+    };
+
+    assert!(
+        !sidecar_is_mapped(),
+        "fresh fixture should have no live mmap"
+    );
+    for _ in 0..2 {
+        let loaded = HnswIndex::try_load_native(&metadata_path, &source)
+            .expect("check persisted native graph")
+            .expect("must load native graph, not rebuild it");
+        assert!(
+            sidecar_is_mapped(),
+            "native open must hold the sidecar mmap"
+        );
+        let hits = loaded
+            .knn_search(&vectors[7], 1, HNSW_DEFAULT_EF_SEARCH)
+            .expect("query reopened native graph");
+        assert_eq!(hits[0].doc_id, "doc-0007");
+        drop(loaded);
+        // munmap is synchronous with the owner's drop; no sleep or retry
+        // should be needed to distinguish a leak from reclamation.
+        assert!(
+            !sidecar_is_mapped(),
+            "drop must release the native sidecar mmap"
+        );
+    }
+}
+
 #[test]
 fn public_strict_load_reports_native_without_mutating_selected_artifacts() {
     let root = temp_path("public-strict-native", "dir");
