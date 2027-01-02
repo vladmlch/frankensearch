@@ -776,3 +776,43 @@ mod wave_n7_softmax_adversarial_tests {
         eprintln!("WAVE_N7_A6_SOFTMAX_100K_PASS max_abs_err={max_abs_err:.3e}");
     }
 }
+
+#[cfg(test)]
+mod n96_softmax_lane_tests {
+    use super::*;
+
+    #[test]
+    fn n96_fs_087_softmax_past_exact_vector_lane_boundaries_matches_f64() {
+        for len in [7, 8, 9, 15, 16, 17, 31, 32, 33, 40] {
+            let input: Vec<f32> = (0..len)
+                .map(|i| f32::from(i16::try_from((i * 13 + 19) % 31).unwrap() - 15) / 7.0)
+                .collect();
+            let weights: Vec<f64> = input.iter().map(|&x| (f64::from(x) * 0.75).exp()).collect();
+            let denom = weights.iter().sum::<f64>();
+            let mut observed = input;
+            softmax_row_fused(&mut observed, 0.75);
+            for (p, reference) in observed.into_iter().zip(weights) {
+                let error = (f64::from(p) - reference / denom).abs();
+                assert!(
+                    error < 0.000_001,
+                    "length {len}: softmax probability error {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn n96_fs_086_softmax_pivot_sign_of_zero_preserves_probabilities() {
+        assert_eq!(
+            scalar_exp_fma(0.0).to_bits(),
+            scalar_exp_fma(-0.0).to_bits()
+        );
+        let exps = exp_vec8_non_fused(f32x8::new([0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0]));
+        assert_eq!(exps.to_array(), [1.0; 8]);
+        let mut a = [-1.0, -0.0, 0.0, -2.0, -3.0, -4.0, -2.0, -1.0, -0.0];
+        let mut b = a.map(|x| if x == 0.0 { 0.0 } else { x });
+        softmax_row_fused(&mut a, 1.0);
+        softmax_row_fused(&mut b, 1.0);
+        assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+    }
+}

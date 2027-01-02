@@ -29,6 +29,13 @@ pub(super) struct QLinear {
     pub(super) packed: bool,
 }
 
+// All -128 products still fit i32 at this width. Detect CPU features only
+// in the caller, so dispatch decisions can be tested without ISA execution.
+#[cfg(target_arch = "x86_64")]
+fn can_use_avx2_exact_dots(packed: bool, width: usize, avx2: bool, full_vnni: bool) -> bool {
+    !packed && width <= 131_071 && avx2 && !full_vnni
+}
+
 /// Use the index's exact integer SIMD reduction on AVX2 hosts without VNNI.
 /// Activation quantization is the same public frankentorch per-row operation:
 /// its weight and activation helpers use identical max/scale/ties-even rules.
@@ -135,15 +142,14 @@ impl LinearWeights {
                     return Err(rerank_err("linear.int8", "input dimensions disagree"));
                 }
                 #[cfg(target_arch = "x86_64")]
-                if !q.packed
-                    // Even all -128 products fit i32 below this bound. The
-                    // registered BERT linears use widths 384 and 1536.
-                    && q.in_ <= 131_071
-                    && std::is_x86_feature_detected!("avx2")
-                    && !(std::is_x86_feature_detected!("avx512vnni")
+                if can_use_avx2_exact_dots(
+                    q.packed,
+                    q.in_,
+                    std::is_x86_feature_detected!("avx2"),
+                    std::is_x86_feature_detected!("avx512vnni")
                         && std::is_x86_feature_detected!("avx512bw")
-                        && std::is_x86_feature_detected!("avx512f"))
-                {
+                        && std::is_x86_feature_detected!("avx512f"),
+                ) {
                     return Ok(linear_int8_exact_dots(x, m, q));
                 }
                 Ok(if q.packed {
@@ -519,4 +525,86 @@ pub fn build_model(shared: SharedWeights) -> SearchResult<Model> {
         encoder_layers,
         weights_boundary,
     })
+}
+
+#[cfg(test)]
+mod n96_weight_tests {
+    use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn n96_fs_092_exact_dot_dispatch_honors_all_preconditions() {
+        assert!(can_use_avx2_exact_dots(false, 131_071, true, false));
+        assert!(!can_use_avx2_exact_dots(false, 131_072, true, false));
+        assert!(!can_use_avx2_exact_dots(true, 384, true, false));
+        assert!(!can_use_avx2_exact_dots(false, 384, false, false));
+        assert!(!can_use_avx2_exact_dots(false, 384, true, true));
+    }
+
+    #[test]
+    fn n96_fs_093_keep_embedding_and_layer_norm_but_not_auxiliary_bias() {
+        let directory = tempfile::tempdir().expect("weight fixture directory");
+        let path = directory.path().join("model.safetensors");
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (name, shape, value) in [
+            (
+                "bert.encoder.layer.0.attention.self.query.weight",
+                vec![H, H],
+                1.0_f32,
+            ),
+            (
+                "bert.encoder.layer.0.attention.self.key.weight",
+                vec![H, H],
+                1.0_f32,
+            ),
+            (
+                "bert.encoder.layer.0.attention.self.value.weight",
+                vec![H, H],
+                1.0_f32,
+            ),
+            (
+                "bert.embeddings.word_embeddings.weight",
+                vec![1, H],
+                2.0_f32,
+            ),
+            ("bert.embeddings.LayerNorm.bias", vec![H], 3.0_f32),
+            ("auxiliary.bias", vec![1], 4.0_f32),
+        ] {
+            let start = data.len();
+            for _ in 0..shape.iter().product::<usize>() {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            header.insert(
+                name.to_owned(),
+                serde_json::json!({
+                    "dtype": "F32", "shape": shape, "data_offsets": [start, data.len()],
+                }),
+            );
+        }
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut file = u64::try_from(header.len()).unwrap().to_le_bytes().to_vec();
+        file.extend_from_slice(&header);
+        file.extend_from_slice(&data);
+        std::fs::write(&path, file).unwrap();
+        let result = parse_weights(&path, LinearPrecision::F32).expect("parse synthetic weights");
+        assert_eq!(result.encoder_layers, 1);
+        assert!(
+            result
+                .qw
+                .contains_key("bert.encoder.layer.0.attention.self.qkv")
+        );
+        assert!(
+            result
+                .f32_params
+                .contains_key("bert.embeddings.word_embeddings.weight"),
+            "embedding table is a retained inference parameter"
+        );
+        assert!(
+            result
+                .f32_params
+                .contains_key("bert.embeddings.LayerNorm.bias")
+        );
+        assert!(!result.f32_params.contains_key("auxiliary.bias"));
+    }
 }

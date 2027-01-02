@@ -515,16 +515,7 @@ impl NativeEmbedder {
         let mut start = 0usize;
         while start < token_batches.len() {
             checkpoint()?;
-            let mut end = start;
-            let mut tok = 0usize;
-            while end < token_batches.len() {
-                let len = token_batches[end].len().max(1);
-                if end > start && tok + len > MAX_BATCH_TOKENS {
-                    break;
-                }
-                tok += len;
-                end += 1;
-            }
+            let end = token_budget_chunk_end(&token_batches, start, MAX_BATCH_TOKENS);
             out.extend(model.embed_forward(&token_batches[start..end])?);
             start = end;
         }
@@ -540,6 +531,22 @@ impl NativeEmbedder {
         }
         Ok(out)
     }
+}
+
+// Returns the exclusive end of the next contiguous chunk (start < len).
+// An over-budget input is still admitted alone so the loop always advances.
+fn token_budget_chunk_end(token_batches: &[Vec<i64>], start: usize, budget: usize) -> usize {
+    let mut end = start;
+    let mut tok = 0usize;
+    while end < token_batches.len() {
+        let len = token_batches[end].len().max(1);
+        if end > start && tok + len > budget {
+            break;
+        }
+        tok += len;
+        end += 1;
+    }
+    end
 }
 
 fn native_checkpoint(cx: &Cx) -> SearchResult<()> {
@@ -1357,5 +1364,31 @@ mod tests {
             repeat_elapsed.as_millis(),
             conformance_elapsed.as_millis()
         );
+    }
+}
+
+#[cfg(test)]
+mod n96_token_budget_tests {
+    use super::*;
+
+    #[test]
+    fn n96_fs_094_final_chunk_is_exclusive_at_batch_end() {
+        let batch = vec![vec![1, 2], vec![3]];
+        let end = std::panic::catch_unwind(|| token_budget_chunk_end(&batch, 0, 3))
+            .expect("chunk planning must stop at the input boundary");
+        assert_eq!(end, batch.len());
+    }
+
+    #[test]
+    fn n96_fs_095_chunk_budget_counts_actual_tokens_and_empty_inputs() {
+        let batch = vec![vec![1, 2, 3], vec![4, 5, 6], vec![], vec![7]];
+        assert_eq!(
+            token_budget_chunk_end(&batch, 0, 5),
+            1,
+            "two three-token documents do not fit a five-token chunk"
+        );
+        assert_eq!(token_budget_chunk_end(&batch, 1, 5), 4);
+        assert_eq!(token_budget_chunk_end(&batch, 1, 3), 2);
+        assert_eq!(token_budget_chunk_end(&batch, 0, 2), 1);
     }
 }

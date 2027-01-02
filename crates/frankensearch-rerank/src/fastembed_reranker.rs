@@ -343,3 +343,21 @@ mod tests {
         assert!(files.contains(&"config.json"));
     }
 }
+
+#[cfg(test)]
+mod n96_index_validation_tests {
+    use super::*;
+
+    #[test]
+    fn n96_fs_085_first_out_of_range_index_is_a_typed_failure() {
+        let docs = [RerankDocument {
+            doc_id: "one".into(),
+            text: "example".into(),
+        }];
+        let result = std::panic::catch_unwind(|| {
+            validate_rerank_results(RERANKER_ID, &docs, [(1, 0.5)].into_iter())
+        })
+        .expect("backend response validation must not index beyond the score array");
+        assert!(matches!(result, Err(SearchError::RerankFailed { .. })));
+    }
+}

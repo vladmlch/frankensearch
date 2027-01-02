@@ -855,20 +855,7 @@ impl Model {
         // Mean-pool each input's token rows → [H], then L2-normalize to a unit vector.
         let mut out = Vec::with_capacity(n_docs);
         for (&off, &len) in offsets.iter().zip(&lens) {
-            let mut acc = vec![0.0f32; H];
-            if len > 0 {
-                let doc = &emb_vals[off * H..(off + len) * H];
-                for t in 0..len {
-                    let row = &doc[t * H..t * H + H];
-                    for (a, &r) in acc.iter_mut().zip(row) {
-                        *a += r;
-                    }
-                }
-                let inv = 1.0 / len as f32;
-                for a in &mut acc {
-                    *a *= inv;
-                }
-            }
+            let mut acc = mean_pool_token_rows(&emb_vals, off, len);
             #[cfg(test)]
             certificate_trace::floats("embedding.mean_pool", &[H], &acc);
             normalize_finite_embedding(&mut acc)?;
@@ -877,5 +864,43 @@ impl Model {
             out.push(acc);
         }
         Ok(out)
+    }
+}
+
+// Pool one document's contiguous H-wide slice; a document with no rows
+// keeps its (normalizable) zero vector even in a nonempty mixed batch.
+#[allow(clippy::cast_precision_loss)]
+fn mean_pool_token_rows(emb_vals: &[f32], off: usize, len: usize) -> Vec<f32> {
+    let mut acc = vec![0.0f32; H];
+    if len > 0 {
+        let doc = &emb_vals[off * H..(off + len) * H];
+        for t in 0..len {
+            let row = &doc[t * H..t * H + H];
+            for (a, &r) in acc.iter_mut().zip(row) {
+                *a += r;
+            }
+        }
+        let inv = 1.0 / len as f32;
+        for a in &mut acc {
+            *a *= inv;
+        }
+    }
+    acc
+}
+
+#[cfg(test)]
+mod n96_mean_pool_tests {
+    use super::*;
+
+    #[test]
+    fn n96_fs_090_empty_document_preserves_zero_in_mixed_batch() {
+        let rows = vec![2.0; H];
+        let mut empty = mean_pool_token_rows(&rows, 1, 0);
+        assert!(
+            empty.iter().all(|n| *n == 0.0),
+            "empty token slice yields zeros"
+        );
+        normalize_finite_embedding(&mut empty).expect("finite empty document vector");
+        assert!(mean_pool_token_rows(&rows, 0, 1).iter().all(|n| *n == 2.0));
     }
 }
