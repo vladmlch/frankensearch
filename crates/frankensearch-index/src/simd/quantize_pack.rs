@@ -882,7 +882,10 @@ pub(super) unsafe fn encode_f32_to_f16_extend_avx2(src: &[f32], dst: &mut Vec<f1
 /// (doc-hidden) for the bench A/B.
 #[doc(hidden)]
 pub fn encode_f32_to_f16_extend_generic(src: &[f32], dst: &mut Vec<f16>) {
-    dst.extend(src.iter().map(|&v| f16::from_f32(clamp_finite_f32_for_f16(v))));
+    dst.extend(
+        src.iter()
+            .map(|&v| f16::from_f32(clamp_finite_f32_for_f16(v))),
+    );
 }
 
 #[cfg(test)]
@@ -898,7 +901,10 @@ mod wp_se_fs_01_f16_clamp_tests {
         assert_eq!(clamp_finite_f32_for_f16(0.5), 0.5);
         assert!(clamp_finite_f32_for_f16(f32::NAN).is_nan());
         assert_eq!(clamp_finite_f32_for_f16(f32::INFINITY), f32::INFINITY);
-        assert_eq!(clamp_finite_f32_for_f16(f32::NEG_INFINITY), f32::NEG_INFINITY);
+        assert_eq!(
+            clamp_finite_f32_for_f16(f32::NEG_INFINITY),
+            f32::NEG_INFINITY
+        );
     }
 
     #[test]

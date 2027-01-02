@@ -716,10 +716,15 @@ fn identified_query_response_refusals_cannot_score_or_hide_behind_lexical_result
                         };
                         if cached {
                             match fault {
-                                "space" | "producer" | "input" | "storage" | "malformed" => assert!(
-                                    matches!(&error, SearchError::UnverifiableRemoteSpace { .. }),
-                                    "{layout}/{tier}/{fault} (cached): {error}"
-                                ),
+                                "space" | "producer" | "input" | "storage" | "malformed" => {
+                                    assert!(
+                                        matches!(
+                                            &error,
+                                            SearchError::UnverifiableRemoteSpace { .. }
+                                        ),
+                                        "{layout}/{tier}/{fault} (cached): {error}"
+                                    )
+                                }
                                 "short" | "long" | "nan" | "infinity" => assert!(
                                     matches!(
                                         &error,
